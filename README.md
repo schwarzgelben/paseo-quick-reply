@@ -1,5 +1,10 @@
 # Paseo Quick Reply
 
+[![npm version](https://img.shields.io/npm/v/paseo-quick-reply)](https://www.npmjs.com/package/paseo-quick-reply)
+[![GitHub Release](https://img.shields.io/github/v/release/schwarzgelben/paseo-quick-reply)](https://github.com/schwarzgelben/paseo-quick-reply/releases)
+[![CI](https://github.com/schwarzgelben/paseo-quick-reply/actions/workflows/ci.yml/badge.svg)](https://github.com/schwarzgelben/paseo-quick-reply/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 English | [简体中文](#中文说明)
 
 A zero-runtime-dependency [Paseo](https://paseo.sh) plugin that suggests 1-3 follow-up replies above the composer after each completed turn.
@@ -21,10 +26,12 @@ A zero-runtime-dependency [Paseo](https://paseo.sh) plugin that suggests 1-3 fol
 
 ## Installation
 
-From npm:
+From [npm](https://www.npmjs.com/package/paseo-quick-reply) (recommended):
 
 ```sh
 paseo plugin install npm:paseo-quick-reply
+# or pin a specific version
+paseo plugin install npm:paseo-quick-reply@0.2.1
 ```
 
 From GitHub:
@@ -39,7 +46,7 @@ From a local directory:
 paseo plugin install /path/to/paseo-quick-reply
 ```
 
-After editing locally, reload with:
+`paseo plugin add` is an alias for `paseo plugin install`. After editing locally, reload with:
 
 ```sh
 paseo plugin reload quick-reply
@@ -81,8 +88,22 @@ npm run check
 
 ### 安装与开发
 
-- 安装：`paseo plugin install npm:paseo-quick-reply`（或 `git:schwarzgelben/paseo-quick-reply` / 本地目录路径）
-- 本地重载：`paseo plugin reload quick-reply`
+从 [npm](https://www.npmjs.com/package/paseo-quick-reply) 安装（推荐）：
+
+```sh
+paseo plugin install npm:paseo-quick-reply
+# 或指定版本
+paseo plugin install npm:paseo-quick-reply@0.2.1
+```
+
+从 GitHub 或本地目录安装：
+
+```sh
+paseo plugin install git:schwarzgelben/paseo-quick-reply
+paseo plugin install /path/to/paseo-quick-reply
+```
+
+- 本地重载：`paseo plugin reload quick-reply`（`paseo plugin add` 与 `install` 等价）
 - 依赖要求：Paseo `>= 0.23.2`，且所用 Agent Provider 支持 `appendSystemPrompt`
 - 验证命令：`npm install && npm run check`
 
