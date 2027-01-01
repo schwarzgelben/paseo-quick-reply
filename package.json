@@ -1,6 +1,6 @@
 {
   "name": "paseo-quick-reply",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Suggest 1-3 follow-up replies above the composer after each turn with click-to-fill, Shift+click/long-press multi-select, and Tab cycling.",
   "license": "MIT",
   "private": true,
