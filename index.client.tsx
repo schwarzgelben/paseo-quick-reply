@@ -33,7 +33,7 @@ import {
   SettingsSwitch,
   Shortcut,
 } from "@getpaseo/plugin/client/ui";
-import { FENCE_LANG, parseCandidateLines } from "./shared/extract.ts";
+import { FENCE_LANG, isHideableUnclosedBlock, parseCandidateLines } from "./shared/extract.ts";
 import {
   matchSelectedItems,
   nextOptimisticAfterApply,
@@ -715,7 +715,7 @@ function NextRepliesCodeBlock({
     }
   }, [onSyncEnabled, settings]);
 
-  if (settings.status === "ready" && settings.values.enabled) {
+  if (settings.status === "loading" || (settings.status === "ready" && settings.values.enabled)) {
     return null;
   }
   const fontSize = theme.fontSize?.code ?? theme.fontSize?.sm ?? 13;
@@ -880,7 +880,11 @@ export default function contribute(client: PluginClientContext) {
       render: (input) => {
         if (input.context !== "agent") return null;
         if (input.phase === "complete") {
-          if (!input.closed || parseCandidateLines(input.code).length === 0) {
+          if (input.closed) {
+            if (parseCandidateLines(input.code).length === 0) {
+              return null;
+            }
+          } else if (!isHideableUnclosedBlock(input.code)) {
             return null;
           }
         }

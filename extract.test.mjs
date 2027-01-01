@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractReplies, parseCandidateLines } from "./shared/extract.ts";
+import {
+  buildSystemInstruction,
+  extractReplies,
+  GENUI_COORDINATION_INSTRUCTION,
+  isHideableUnclosedBlock,
+  parseCandidateLines,
+  SYSTEM_INSTRUCTION,
+} from "./shared/extract.ts";
 
 test("extracts 1-3 candidates from trailing next-replies fence", () => {
   const md = [
@@ -100,4 +107,24 @@ test("parseCandidateLines matches extractReplies filtering rules", () => {
     "Check CI",
     "Open diff",
   ]);
+});
+
+test("buildSystemInstruction appends GenUI coordination only when genUiActive is true", () => {
+  assert.equal(buildSystemInstruction(), SYSTEM_INSTRUCTION);
+  assert.equal(buildSystemInstruction({ genUiActive: false }), SYSTEM_INSTRUCTION);
+  assert.equal(
+    buildSystemInstruction({ genUiActive: true }),
+    `${SYSTEM_INSTRUCTION}\n${GENUI_COORDINATION_INSTRUCTION}`,
+  );
+});
+
+test("isHideableUnclosedBlock hides streaming next-replies including partial closing fences", () => {
+  assert.equal(isHideableUnclosedBlock(""), true);
+  assert.equal(isHideableUnclosedBlock("   \n"), true);
+  assert.equal(isHideableUnclosedBlock("Run tests"), true);
+  assert.equal(isHideableUnclosedBlock("Run tests\nShow diff\nCommit\n``"), true);
+  assert.equal(isHideableUnclosedBlock("Run tests\n~~"), true);
+  assert.equal(isHideableUnclosedBlock("One\nTwo\nThree\nFour"), false);
+  assert.equal(isHideableUnclosedBlock("rm -rf ./data"), false);
+  assert.equal(isHideableUnclosedBlock("Bearer super_secret_token_value_1234567890"), false);
 });

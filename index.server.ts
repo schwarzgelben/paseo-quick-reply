@@ -1,5 +1,13 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { extractReplies, PROMPT_TAG, SYSTEM_INSTRUCTION } from "./shared/extract.ts";
+import { buildSystemInstruction, extractReplies, PROMPT_TAG } from "./shared/extract.ts";
+import {
+  collectUiSpecsFromSlice,
+  extractGenUiFollowUps,
+  hasInteractiveGenUi,
+  isGenUiActiveOnOpen,
+  isGenUiRepairMessage,
+  pickLatestGenUiBlockKey,
+} from "./shared/genui.ts";
 import {
   quickReplySettings,
   suggestionsDismissRpc,
@@ -18,34 +26,141 @@ interface StoredSuggestions {
 interface TimelineEntry {
   seqEnd?: number;
   turnId?: string | null;
-  item: { type: string; text?: unknown; messageId?: unknown };
+  item: {
+    type: string;
+    text?: unknown;
+    messageId?: unknown;
+    kind?: unknown;
+    data?: unknown;
+  };
 }
 
 function isExcludedLabels(labels: Readonly<Record<string, string>> | undefined): boolean {
   return Boolean(labels?.["paseo.parent-agent-id"] || labels?.["paseo-bots.asked-by"]);
 }
 
-function pickLatestAssistantReply(
-  entries: readonly TimelineEntry[],
+function findLastUserIndex(entries: readonly TimelineEntry[], endExclusive: number): number {
+  for (let i = endExclusive - 1; i >= 0; i--) {
+    if (entries[i]!.item.type === "user_message") return i;
+  }
+  return -1;
+}
+
+function filterTurnSlice(
+  slice: readonly TimelineEntry[],
   turnId: string | null,
+): readonly TimelineEntry[] {
+  if (turnId === null) return slice;
+  return slice.filter((entry) => !entry.turnId || entry.turnId === turnId);
+}
+
+function pickAssistantFromSlice(
+  slice: readonly TimelineEntry[],
+  fallbackTurnId: string | null,
 ): { turnKey: string; text: string } | null {
-  const lastUserIdx = entries.findLastIndex((entry) => entry.item.type === "user_message");
-  const slice = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
   const assistant = slice.findLast(
     (entry) =>
       entry.item.type === "assistant_message" &&
       typeof entry.item.text === "string" &&
-      entry.item.text.trim().length > 0 &&
-      (turnId === null || !entry.turnId || entry.turnId === turnId),
+      entry.item.text.trim().length > 0,
   );
   if (!assistant || typeof assistant.item.text !== "string") return null;
   const key =
     (typeof assistant.item.messageId === "string" && assistant.item.messageId) ||
     (typeof assistant.turnId === "string" && assistant.turnId) ||
     (typeof assistant.seqEnd === "number" ? `seq:${assistant.seqEnd}` : null) ||
-    turnId ||
+    fallbackTurnId ||
     "0";
   return { turnKey: key, text: assistant.item.text };
+}
+
+function resolveTurnSuggestions(
+  entries: readonly TimelineEntry[],
+  turnId: string | null,
+): { turnKey: string; items: string[]; attachedSignal: boolean } {
+  const lastUserIdx = findLastUserIndex(entries, entries.length);
+  const latestRawSlice = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+  const latestSlice = filterTurnSlice(latestRawSlice, turnId);
+  const latestAssistant = pickAssistantFromSlice(latestSlice, turnId);
+  const latestItems = latestAssistant ? extractReplies(latestAssistant.text) : [];
+  const latestUiSpecs = collectUiSpecsFromSlice(latestSlice);
+
+  if (hasInteractiveGenUi(latestUiSpecs)) {
+    return {
+      turnKey: latestAssistant?.turnKey ?? "",
+      items: [],
+      attachedSignal: latestItems.length > 0,
+    };
+  }
+
+  if (latestItems.length > 0 && latestAssistant) {
+    return {
+      turnKey: latestAssistant.turnKey,
+      items: latestItems,
+      attachedSignal: true,
+    };
+  }
+
+  const latestFollowUps = extractGenUiFollowUps(latestUiSpecs);
+  if (latestFollowUps.length > 0) {
+    return {
+      turnKey:
+        latestAssistant?.turnKey ||
+        pickLatestGenUiBlockKey(latestSlice, turnId) ||
+        turnId ||
+        "0",
+      items: latestFollowUps,
+      attachedSignal: false,
+    };
+  }
+
+  // GenUI's autoRepair sends a `[genui]` user prompt asking for corrected ```ui blocks only.
+  // Preserve suggestions from the immediately preceding user turn unless interactive UI took over.
+  if (lastUserIdx >= 0 && isGenUiRepairMessage(entries[lastUserIdx]!.item.text)) {
+    let sliceEnd = lastUserIdx;
+    while (sliceEnd > 0) {
+      const prevUserIdx = findLastUserIndex(entries, sliceEnd);
+      if (prevUserIdx >= 0 && isGenUiRepairMessage(entries[prevUserIdx]!.item.text)) {
+        sliceEnd = prevUserIdx;
+        continue;
+      }
+      const prevSlice =
+        prevUserIdx >= 0 ? entries.slice(prevUserIdx + 1, sliceEnd) : entries.slice(0, sliceEnd);
+      const prevUiSpecs = collectUiSpecsFromSlice(prevSlice, {
+        includeAssistantFences: latestUiSpecs.length === 0,
+        includePluginBlocks: true,
+      });
+      if (hasInteractiveGenUi(prevUiSpecs)) {
+        return { turnKey: "", items: [], attachedSignal: false };
+      }
+      const prevAssistant = pickAssistantFromSlice(prevSlice, null);
+      if (prevAssistant) {
+        const prevItems = extractReplies(prevAssistant.text);
+        if (prevItems.length > 0) {
+          return {
+            turnKey: prevAssistant.turnKey,
+            items: prevItems,
+            attachedSignal: true,
+          };
+        }
+      }
+      const prevFollowUps = extractGenUiFollowUps(prevUiSpecs);
+      if (prevFollowUps.length > 0) {
+        return {
+          turnKey: prevAssistant?.turnKey || pickLatestGenUiBlockKey(prevSlice, null) || "0",
+          items: prevFollowUps,
+          attachedSignal: false,
+        };
+      }
+      break;
+    }
+  }
+
+  return {
+    turnKey: latestAssistant?.turnKey ?? "",
+    items: [],
+    attachedSignal: false,
+  };
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -173,20 +288,19 @@ export default function contribute(server: PluginServerContext) {
       });
       if (!isTokenCurrent(agentId, token, epoch)) return;
       if (page.error || !Array.isArray(page.entries)) return;
-      const latest = pickLatestAssistantReply(page.entries as readonly TimelineEntry[], turnId);
-      if (!latest) {
-        setSuggestions(agentId, null);
-        return;
-      }
-      const items = extractReplies(latest.text);
-      if (items.length > 0) {
+      const resolved = resolveTurnSuggestions(page.entries as readonly TimelineEntry[], turnId);
+      if (resolved.attachedSignal) {
         markAttached(agentId);
       }
-      if (dismissedKeys.get(agentId) === latest.turnKey) {
+      if (resolved.items.length === 0) {
         setSuggestions(agentId, null);
         return;
       }
-      setSuggestions(agentId, items.length > 0 ? { turnKey: latest.turnKey, items } : null);
+      if (dismissedKeys.get(agentId) === resolved.turnKey) {
+        setSuggestions(agentId, null);
+        return;
+      }
+      setSuggestions(agentId, { turnKey: resolved.turnKey, items: resolved.items });
     } catch {
       // Ignore transient timeline fetch errors.
     } finally {
@@ -308,9 +422,12 @@ export default function contribute(server: PluginServerContext) {
       markAttached(request.agentId);
       const existing = request.appendSystemPrompt ?? [];
       if (existing.some((part) => part.includes(PROMPT_TAG))) return;
+      const instruction = buildSystemInstruction({
+        genUiActive: isGenUiActiveOnOpen(request),
+      });
       return {
         ...request,
-        appendSystemPrompt: [...existing, SYSTEM_INSTRUCTION],
+        appendSystemPrompt: [...existing, instruction],
       };
     }),
     server.addHook("agent.turn.before", async ({ agent }) => {

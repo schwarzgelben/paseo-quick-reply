@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import contribute from "./index.server.ts";
 import { suggestionsDismissRpc, suggestionsWatchSub } from "./shared/contracts.ts";
+import { GENUI_COORDINATION_INSTRUCTION, SYSTEM_INSTRUCTION } from "./shared/extract.ts";
+import { GENUI_BLOCK_KIND, GENUI_PROMPT_MARKER, GENUI_RENDER_TOOL } from "./shared/genui.ts";
 
 function createHarness({ initialEnabled = true } = {}) {
   const hooks = new Map();
@@ -738,5 +740,497 @@ test("skips paseo-bots delegated sessions across open, turn.after, and watch", a
   assert.equal(events.at(-1).attached, false);
   assert.deepEqual(events.at(-1).items, []);
   unsub();
+  await harness.cleanup();
+});
+
+test("agent.open.before injects GenUI coordination only when GenUI is active", async () => {
+  const harness = createHarness();
+
+  const plainRes = await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId: "agent-plain",
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  });
+  assert.deepEqual(plainRes.appendSystemPrompt, [SYSTEM_INSTRUCTION]);
+
+  const toolRes = await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId: "agent-genui-tool",
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+      tools: [{ name: GENUI_RENDER_TOOL }],
+    },
+  });
+  assert.deepEqual(toolRes.appendSystemPrompt, [
+    `${SYSTEM_INSTRUCTION}\n${GENUI_COORDINATION_INSTRUCTION}`,
+  ]);
+
+  const promptRes = await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId: "agent-genui-prompt",
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [`${GENUI_PROMPT_MARKER}\n# Inline UI`],
+      tools: [],
+    },
+  });
+  assert.equal(promptRes.appendSystemPrompt.length, 2);
+  assert.equal(
+    promptRes.appendSystemPrompt[1],
+    `${SYSTEM_INSTRUCTION}\n${GENUI_COORDINATION_INSTRUCTION}`,
+  );
+
+  await harness.cleanup();
+});
+
+test("yields suggestions on interactive ui fence or render_ui genui-block, keeps them on display-only ui", async () => {
+  const harness = createHarness();
+  const agentId = "agent-genui-yield";
+  const events = [];
+  let entries = [];
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
+          },
+          timeline: {
+            async refetch() {
+              return { entries };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+
+  // 1. Pure display UI mentioning interactive component names in text -> keep suggestions.
+  entries = [
+    { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Compare options" } },
+    {
+      turnId: "t1",
+      seqEnd: 2,
+      item: {
+        type: "assistant_message",
+        text: [
+          "Summary.",
+          "",
+          "```ui",
+          'Card("Overview", [Table(["Feature"], [["Form / Plan / Decision"]])])',
+          "```",
+          "",
+          "```next-replies",
+          "Implement plan",
+          "Show diff",
+          "```",
+        ].join("\n"),
+      },
+    },
+  ];
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  assert.deepEqual(events.at(-1).items, ["Implement plan", "Show diff"]);
+  assert.equal(events.at(-1).attached, true);
+
+  // 2. Interactive Form card -> yield suggestions.
+  entries = [
+    ...entries,
+    { turnId: "t2", seqEnd: 3, item: { type: "user_message", text: "Configure" } },
+    {
+      turnId: "t2",
+      seqEnd: 4,
+      item: {
+        type: "assistant_message",
+        text: [
+          "Choose settings.",
+          "",
+          "```ui",
+          'Card("Setup", [Form([Input($name, label: "Name")], submit: "Apply")])',
+          "```",
+          "",
+          "```next-replies",
+          "Should be hidden",
+          "```",
+        ].join("\n"),
+      },
+    },
+  ];
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t2",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  assert.deepEqual(events.at(-1).items, []);
+
+  // 3. Interactive card emitted via render_ui plugin timeline entry -> yield suggestions.
+  entries = [
+    ...entries,
+    { turnId: "t3", seqEnd: 5, item: { type: "user_message", text: "Draft plan" } },
+    {
+      turnId: "t3",
+      seqEnd: 6,
+      item: {
+        type: "plugin",
+        kind: GENUI_BLOCK_KIND,
+        data: { language: "ui", code: 'Card("Plan", [Plan([{title: "Step 1"}])])' },
+      },
+    },
+    {
+      turnId: "t3",
+      seqEnd: 7,
+      item: {
+        type: "assistant_message",
+        text: "Ready.\n\n```next-replies\nAlso hidden\n```",
+      },
+    },
+  ];
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t3",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  assert.deepEqual(events.at(-1).items, []);
+
+  unsub();
+  await harness.cleanup();
+});
+
+test("preserves previous turn suggestions across [genui] autoRepair unless repaired UI is interactive", async () => {
+  const harness = createHarness();
+  const agentId = "agent-genui-repair";
+  const events = [];
+  let entries = [];
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
+          },
+          timeline: {
+            async refetch() {
+              return { entries };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId,
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+      tools: [{ name: GENUI_RENDER_TOOL }],
+    },
+  });
+
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+
+  // Original turn had broken ui + valid next-replies, followed by [genui] repair turn with fixed display ui.
+  entries = [
+    { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Show status" } },
+    {
+      turnId: "t1",
+      seqEnd: 2,
+      item: {
+        type: "assistant_message",
+        messageId: "msg-orig",
+        text: [
+          "Here is the status.",
+          "",
+          "```ui",
+          'Card("Broken", [Metric("A")])',
+          "```",
+          "",
+          "```next-replies",
+          "Check logs",
+          "Run tests",
+          "```",
+        ].join("\n"),
+      },
+    },
+    {
+      turnId: "t2",
+      seqEnd: 3,
+      item: {
+        type: "user_message",
+        text: "[genui] Your last reply has ```ui blocks the user sees as errors:",
+      },
+    },
+    {
+      turnId: "t2",
+      seqEnd: 4,
+      item: {
+        type: "assistant_message",
+        messageId: "msg-repair",
+        text: '```ui\nCard("Fixed", [Metric("A", "100%")])\n```',
+      },
+    },
+  ];
+
+  await harness.hooks.get("agent.turn.before")({
+    agent: { id: agentId, background: false, parentAgentId: null },
+    turnId: "t2",
+  });
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t2",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+
+  assert.deepEqual(events.at(-1).items, ["Check logs", "Run tests"]);
+  assert.equal(events.at(-1).turnKey, "msg-orig");
+
+  // Dismissing the preserved turnKey keeps it dismissed even on subsequent watch recovery.
+  assert.equal(
+    harness.handlers.get(suggestionsDismissRpc.name)({ agentId, turnKey: "msg-orig" }),
+    true,
+  );
+  unsub();
+
+  const eventsAfterResub = [];
+  const unsub2 = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => eventsAfterResub.push(ev) },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(eventsAfterResub.at(-1).items, []);
+  unsub2();
+
+  // If the repaired ui block turns out to be interactive, yield instead of restoring old suggestions.
+  const events3 = [];
+  const unsub3 = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId: "agent-genui-repair-interactive" },
+    {
+      paseo: {
+        agents: {
+          ref() {
+            return {
+              async refresh() {
+                return {
+                  agent: {
+                    id: "agent-genui-repair-interactive",
+                    background: false,
+                    status: "idle",
+                    labels: {},
+                  },
+                };
+              },
+              timeline: {
+                async refetch() {
+                  return {
+                    entries: [
+                      { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Help choose" } },
+                      {
+                        turnId: "t1",
+                        seqEnd: 2,
+                        item: {
+                          type: "assistant_message",
+                          text: "Pick one.\n\n```next-replies\nOption A\n```",
+                        },
+                      },
+                      {
+                        turnId: "t2",
+                        seqEnd: 3,
+                        item: { type: "user_message", text: "[genui] Fix block 1" },
+                      },
+                      {
+                        turnId: "t2",
+                        seqEnd: 4,
+                        item: {
+                          type: "assistant_message",
+                          text: '```ui\nCard("Pick", [Decision([{name: "A", scores: [5]}], ["Cost"])])\n```',
+                        },
+                      },
+                    ],
+                  };
+                },
+              },
+            };
+          },
+        },
+      },
+      push: (ev) => events3.push(ev),
+    },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(events3.at(-1).items, []);
+
+  unsub3();
+  await harness.cleanup();
+});
+
+test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next-replies is absent", async () => {
+  const harness = createHarness();
+  const agentId = "agent-genui-followups";
+  const events = [];
+  let entries = [];
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
+          },
+          timeline: {
+            async refetch() {
+              return { entries };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+
+  // 1. render_ui block with FollowUps and no assistant_message -> extracts FollowUps with block messageId turnKey.
+  entries = [
+    { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Summarize" } },
+    {
+      turnId: "t1",
+      seqEnd: 2,
+      item: {
+        type: "plugin",
+        kind: GENUI_BLOCK_KIND,
+        data: {
+          language: "ui",
+          messageId: "genui-render-1",
+          code: 'Card("Summary", [Text("All green."), FollowUps(["Check coverage", "Run lint"])])',
+        },
+      },
+    },
+  ];
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  assert.deepEqual(events.at(-1).items, ["Check coverage", "Run lint"]);
+  assert.equal(events.at(-1).turnKey, "genui-render-1");
+  assert.equal(events.at(-1).attached, false);
+
+  // Dismissing the render_ui turnKey persists across resubscribe.
+  assert.equal(
+    harness.handlers.get(suggestionsDismissRpc.name)({ agentId, turnKey: "genui-render-1" }),
+    true,
+  );
+  unsub();
+
+  const resubEvents = [];
+  const unsub2 = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => resubEvents.push(ev) },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(resubEvents.at(-1).items, []);
+
+  // 2. When next-replies is also present, prefer next-replies over FollowUps.
+  entries = [
+    ...entries,
+    { turnId: "t2", seqEnd: 3, item: { type: "user_message", text: "Next" } },
+    {
+      turnId: "t2",
+      seqEnd: 4,
+      item: {
+        type: "assistant_message",
+        messageId: "msg-both",
+        text: [
+          "Done.",
+          "",
+          "```ui",
+          'Card("Done", [FollowUps(["From FollowUps"])])',
+          "```",
+          "",
+          "```next-replies",
+          "From next-replies",
+          "```",
+        ].join("\n"),
+      },
+    },
+  ];
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t2",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  assert.deepEqual(resubEvents.at(-1).items, ["From next-replies"]);
+
+  // 3. When Form coexists with FollowUps, submitting UI still yields.
+  entries = [
+    ...entries,
+    { turnId: "t3", seqEnd: 5, item: { type: "user_message", text: "Configure" } },
+    {
+      turnId: "t3",
+      seqEnd: 6,
+      item: {
+        type: "assistant_message",
+        text: '```ui\nCard("Config", [Form([Input($x, label: "X")]), FollowUps(["Ignored"])])\n```',
+      },
+    },
+  ];
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t3",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  assert.deepEqual(resubEvents.at(-1).items, []);
+
+  unsub2();
   await harness.cleanup();
 });

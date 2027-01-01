@@ -33,7 +33,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test extract.test.mjs selection.test.mjs server.test.mjs",
+    "test": "node --test extract.test.mjs genui.test.mjs selection.test.mjs server.test.mjs",
     "check": "npm run typecheck && npm test"
   },
   "devDependencies": {
