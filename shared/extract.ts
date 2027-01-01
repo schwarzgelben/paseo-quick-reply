@@ -16,15 +16,15 @@ export function buildSystemInstruction(options?: { genUiActive?: boolean }): str
 }
 
 const SECRET_RE =
-  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[A-Za-z0-9-]{16,})\b)/i;
+  /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[A-Za-z0-9-]{16,})\b)/i;
 
 const DANGEROUS_RM_RE =
-  /\brm\s+(?=[^\n]*(?:-[A-Za-z]*r[A-Za-z]*\b|--recursive\b))(?=[^\n]*(?:-[A-Za-z]*f[A-Za-z]*\b|--force\b))[^\n]*\S/i;
+  /\brm(?=\s)(?:[^\n]*\s)(?:-[A-Za-z]*r[A-Za-z]*|--recursive)(?=\s|$)/i;
 
 const DANGEROUS_SHELL_RE =
   /(?:\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+if=|\bcurl\b[^|\n]*\|\s*(?:ba)?sh\b|\bwget\b[^|\n]*\|\s*(?:ba)?sh\b|:\(\)\s*\{)/i;
 
-const CONTROL_RE = /[\u0000-\u001F\u007F\u2028\u2029]/;
+const CONTROL_RE = /[\u0000-\u001F\u007F\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069]/;
 
 function stripListPrefix(line: string): string {
   return line

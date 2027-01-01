@@ -15,7 +15,7 @@ A zero-runtime-dependency [Paseo](https://paseo.sh) plugin that suggests 1-3 fol
 
 - **Zero extra API calls**: uses Paseo's `appendSystemPrompt` hook on interactive sessions so the active model emits a hidden trailing `next-replies` fenced block directly in its reply.
 - **Native hidden rendering**: registers a `next-replies` code block renderer (`addCodeBlockRenderer`) that hides the block during streaming (including typewriter reveals inside `genui-text` segments) and once closed with valid candidates, without altering Paseo's Markdown renderer.
-- **Click-to-switch, Shift+click / long-press multi-select & Tab cycling**: click or tap any chip to fill and focus the composer while keeping the suggestion bar open with active highlighting; hold `Shift` while clicking (or long-press on mobile and desktop) to toggle multiple suggestions joined on separate lines in selection order (with order badges); press `Tab` to cycle through suggestions when the composer is empty or holds a single selected suggestion (rebindable via Settings -> Shortcuts).
+- **Draft-preserving click-to-switch, Shift+click / long-press multi-select & Tab cycling**: click or tap any chip to fill and focus the composer—or append it on a new line below any existing custom draft without overwriting your text—while keeping the suggestion bar open with active highlighting (subsequent clicks swap only the trailing suggestion); hold `Shift` while clicking (or long-press on mobile and desktop) to toggle multiple suggestions joined on separate lines in selection order (with order badges, restoring your original draft if all suggestions are toggled off); press `Tab` to cycle through suggestions when the composer has no custom text and holds at most a single selected suggestion (rebindable via Settings -> Shortcuts).
 - **Generative UI (`paseo-plugin-genui`) interoperability**:
   - Automatically detects when Generative UI is active on session open and appends concise coordination rules so follow-up prompts stay consolidated in `next-replies` instead of duplicating `FollowUps`.
   - Automatically yields (hides the suggestion bar) when the turn contains a submitting or approval UI card (`Form`, `Plan`, `Decision`, `Findings`, `Other`, `Send`/`Queue`/default `Button`, or `comments: true` / `editable: true`), while keeping suggestions active on display-only cards and local buttons (`Copy`, `OpenUrl`, `Set`).
@@ -80,7 +80,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 - **零额外模型调用**：在交互式会话打开时通过 `appendSystemPrompt` 钩子追加简短指令，由当前模型直接在回复末尾输出隐藏的 `next-replies` 围栏块。
 - **原生隐藏渲染**：通过 `addCodeBlockRenderer` 在流式输出期间（含 `genui-text` 文本段逐字展开阶段）及合法闭合后隐藏 `next-replies` 代码块，不影响工作区文件预览或关闭插件后的正常 Markdown 展示。
-- **单击切换、Shift+单击 / 长按多选与 Tab 循环**：单击或轻点候选即可填入输入框并聚焦（不自动发送）；桌面端按住 `Shift` 单击或移动端/桌面端长按可按顺序多选拼接（显示顺序角标）；输入框为空或仅选中单条候选时按 `Tab` 循环切换（可在「设置 -> 快捷键」改键）。
+- **保留草稿的单击切换、Shift+单击 / 长按多选与 Tab 循环**：单击或轻点候选即可填入输入框并聚焦（不自动发送）；若输入框已有自定义文字，则保留原文并在下一行追加该候选，再次单击其他候选时仅切换末尾已追加的快捷回复；桌面端按住 `Shift` 单击或移动端/桌面端长按可在末尾按顺序多选拼接（显示顺序角标，全部取消后还原原有草稿）；输入框无自定义文字且为空或仅选中单条候选时按 `Tab` 循环切换（可在「设置 -> 快捷键」改键）。
 - **Generative UI（`paseo-plugin-genui`）协同联动**：
   - 会话打开时自动检测 Generative UI 激活状态，仅在激活时追加精简防重规则，约定后续建议统一走 `next-replies`，避免与卡片内 `FollowUps` 重复。
   - 当本轮包含需要提交或审批的交互卡片（`Form`、`Plan`、`Decision`、`Findings`、`Other`、`Send`/`Queue`/默认发送型 `Button` 或 `comments: true` / `editable: true`）时自动退让隐藏；纯展示卡片与本地动作按钮（`Copy`、`OpenUrl`、`Set`）继续正常显示快捷回复。

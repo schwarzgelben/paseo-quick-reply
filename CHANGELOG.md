@@ -2,6 +2,25 @@
 
 All notable changes to `paseo-quick-reply` are documented in this file.
 
+## [0.2.3] - 2027-01-02
+
+### Added
+- Draft-preserving click and multi-select: clicking a suggestion when the composer already contains custom text now appends it on a new line below your draft instead of overwriting it, tracks explicit plugin provenance (`ManagedDraftState`) so hand-typed text (even lines identical to a candidate) is never overwritten or Tab-hijacked, and restores the original draft byte-for-byte (preserving CRLF, indentation, and trailing blank lines) when all selections are toggled off.
+- Client lifecycle integration tests in `client.test.mjs` mounting the real `index.client.tsx` footer and dynamic code-block renderer (56 passing tests total).
+
+### Fixed
+- **Access control & subscription hygiene**: verified caller visibility via `ctx.paseo.agents.ref(agentId).refresh()` before returning cached suggestions or accepting `suggestions.dismiss`; cleaned up failed initial subscription pushes and switched to per-subscriber `Map<PushFn, PaseoApi>` so multi-client unsubscribes retain an active caller context.
+- **Settings & async state-machine hardening**: awaited `settings.read()` before injecting prompts on cold start (preventing late reads from overriding `subscribe()` and failing closed on read errors); bound preference-triggered refreshes with token/epoch and eligibility checks (`background` / excluded labels); invalidated offline cached suggestions when GenUI toggles change.
+- **Client lifecycle safety**: cleared suggestions and disabled the `Tab` scope when `useSubscription()` transitions to `closed` or `error`; keyed `QuickReplyFooter` by `agentId` to prevent cross-session state bleed on agent switch.
+- **GenUI & safety filtering**: walked back older timeline pages when a long tool-call turn pushes earlier interactive GenUI cards past the 30-entry tail window; verified `pluginId === "genui"` on `genui-block` timeline items; scanned top-level `FollowUps` bindings across multiline comments and rejected dynamic chained expressions; extended candidate filtering to block `github_pat_` tokens, recursive `rm -r`/`--recursive`, and Unicode bidirectional control characters.
+- **Contracts & build guardrails**: bounded `turnKey` to `<= 256` characters and required non-empty `turnKey` on `suggestions.dismiss`; upgraded `scripts/verify-package.mjs` to recursively scan `shared/` using the TypeScript AST for all static, dynamic `import()`, and `require()` Node built-in imports.
+
+### 中文摘要
+- 新增「保留草稿的换行追加」交互：输入框已有文字时点击快捷回复改为在下一行追加并仅切换末尾候选；通过显式写入来源追踪（`ManagedDraftState`）保护手写内容（即使与候选同文也不误删、不抢占 `Tab`），取消全部候选后逐字还原原始草稿（保留 CRLF、缩进与末尾空行）。
+- 服务端加固：为 `suggestions.watch` 与 `suggestions.dismiss` 补齐调用方 Agent 可见性校验；修复 `settings.read()` 冷启动竞态与设置变更异步刷新竞态、后台 Agent 资格校验、离线缓存失效及首推失败订阅泄漏。
+- 客户端与提取器加固：监听 `useSubscription` 终止态清空旧候选；为 `QuickReplyFooter` 增加 `key={agentId}` 防跨会话混用；长工具调用回合向前分页补齐本轮 GenUI 卡片判断；校验 `genui-block` 的 `pluginId`、修复多行注释与动态表达式误解析，并补齐 `github_pat_`、`rm -r` 与 Unicode 双向控制字符过滤。
+- 契约与校验加固：统一 `turnKey` 长度上限 256 并禁止空键 dismiss；新增覆盖真实 `index.client.tsx` 生命周期的客户端集成测试（56 项全通）；升级 `verify-package.mjs` 递归扫描 `shared/` 并以 TypeScript AST 拦截全部 Node 内置模块导入。
+
 ## [0.2.2] - 2027-01-02
 
 ### Added

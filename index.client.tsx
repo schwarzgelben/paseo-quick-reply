@@ -42,11 +42,12 @@ import {
   type ActiveElementLike,
 } from "./shared/client-logic.ts";
 import {
-  matchSelectedItems,
-  nextOptimisticAfterApply,
-  reconcileOptimisticOnPrompt,
-  sanitizeSelectedItems,
+  applyDraftSelection,
+  reconcileDraftOnPrompt,
+  resolveEffectiveDraft,
+  settleDraftAfterGrace,
   toggleSelectedItem,
+  type ManagedDraftState,
 } from "./shared/selection.ts";
 import {
   quickReplySettings,
@@ -70,7 +71,7 @@ const messages = defineTranslations({
       settingsTitle: "Quick Reply",
       settingsEnabledLabel: "Enable quick reply suggestions",
       settingsEnabledHint:
-        "Show 1-3 reply suggestions above the composer after each turn. Click to switch, Shift+click or long-press to multi-select, or press Tab to cycle (applies to newly opened sessions).",
+        "Show 1-3 reply suggestions above the composer after each turn. Click to fill or append below an existing draft, Shift+click or long-press to multi-select, or press Tab to cycle (applies to newly opened sessions).",
       settingsStatusDotLabel: "Show session status dot",
       settingsStatusDotHint:
         "Display the green attachment and running indicator dot at the top-right edge above the composer.",
@@ -90,7 +91,7 @@ const messages = defineTranslations({
       settingsTitle: "快捷回复",
       settingsEnabledLabel: "启用快捷回复建议",
       settingsEnabledHint:
-        "回合结束后在输入框上方提供 1–3 条候选回复，支持单击切换、Shift+单击或长按多选拼接与 Tab 循环填入（仅对开启后新创建或重开的会话生效）。",
+        "回合结束后在输入框上方提供 1–3 条候选回复，支持单击填入（已有草稿时换行追加并保留原文）、Shift+单击或长按多选拼接与 Tab 循环切换（仅对开启后新创建或重开的会话生效）。",
       settingsStatusDotLabel: "显示会话状态绿点",
       settingsStatusDotHint:
         "在输入框上方右边缘显示插件挂载与 Agent 运行态绿色指示点。",
@@ -278,12 +279,13 @@ function QuickReplyFooter({
     enabled: true,
     showStatusDot: true,
   });
-  const [optimisticSelection, setOptimisticSelection] = useState<string[] | null>(null);
-  const optimisticSelectionRef = useRef<string[] | null>(null);
+  const [managedDraft, setManagedDraft] = useState<ManagedDraftState | null>(null);
+  const managedDraftRef = useRef<ManagedDraftState | null>(null);
   const prevTurnKeyRef = useRef("");
   const lastFillAtRef = useRef(0);
   const prevPromptRef = useRef("");
   const latestPromptRef = useRef("");
+  const latestItemsRef = useRef<readonly string[]>([]);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shiftHeldRef = useRef(false);
 
@@ -334,9 +336,9 @@ function QuickReplyFooter({
     }
   }, []);
 
-  const updateOptimistic = useCallback((next: string[] | null) => {
-    optimisticSelectionRef.current = next;
-    setOptimisticSelection(next);
+  const updateManagedDraft = useCallback((next: ManagedDraftState | null) => {
+    managedDraftRef.current = next;
+    setManagedDraft(next);
   }, []);
 
   useEffect(() => () => clearReconcileTimer(), [clearReconcileTimer]);
@@ -352,47 +354,73 @@ function QuickReplyFooter({
       showStatusDot: true,
     });
     prevTurnKeyRef.current = "";
-    updateOptimistic(null);
+    updateManagedDraft(null);
     prevPromptRef.current = "";
     latestPromptRef.current = "";
-  }, [agentId, clearReconcileTimer, updateOptimistic]);
+  }, [agentId, clearReconcileTimer, updateManagedDraft]);
 
-  useSubscription(suggestionsWatchSub, { agentId }, (event) => {
+  const subscription = useSubscription(suggestionsWatchSub, { agentId }, (event) => {
     if (event.agentId !== agentId) return;
     onSyncEnabled(event.enabled);
     if (prevTurnKeyRef.current !== event.turnKey || event.items.length === 0) {
       clearReconcileTimer();
       prevTurnKeyRef.current = event.turnKey;
-      updateOptimistic(null);
+      updateManagedDraft(null);
     }
     setState(event);
   });
 
+  const subscriptionActive =
+    subscription.status === "connecting" || subscription.status === "live";
+
+  useEffect(() => {
+    if (subscriptionActive) return;
+    clearReconcileTimer();
+    prevTurnKeyRef.current = "";
+    updateManagedDraft(null);
+    setState((prev) =>
+      prev.items.length === 0 && !prev.attached && prev.turnKey === ""
+        ? prev
+        : { ...prev, turnKey: "", items: [], attached: false },
+    );
+  }, [clearReconcileTimer, subscriptionActive, updateManagedDraft]);
+
+  const stateMatchesAgent = subscriptionActive && state.agentId === agentId;
+  const activeItems = stateMatchesAgent ? state.items : [];
+  const activeTurnKey = stateMatchesAgent ? state.turnKey : "";
+  latestItemsRef.current = activeItems;
+
   const composer = composers[0];
-  const trimmedPrompt = (composer?.prompt ?? "").trim();
-  latestPromptRef.current = trimmedPrompt;
+  const rawPrompt = composer?.prompt ?? "";
+  latestPromptRef.current = rawPrompt;
 
   const scheduleReconcile = useCallback(
     (delayMs: number) => {
       clearReconcileTimer();
       reconcileTimerRef.current = setTimeout(() => {
         reconcileTimerRef.current = null;
-        updateOptimistic(null);
+        updateManagedDraft(
+          settleDraftAfterGrace({
+            managed: managedDraftRef.current,
+            currentPrompt: latestPromptRef.current,
+            items: latestItemsRef.current,
+          }),
+        );
       }, delayMs);
     },
-    [clearReconcileTimer, updateOptimistic],
+    [clearReconcileTimer, updateManagedDraft],
   );
 
-  // Keep optimistic selection in sync with composer draft updates without rolling back rapid clicks or Tab presses.
+  // Keep managed draft provenance in sync with composer draft updates without rolling back rapid clicks.
   useEffect(() => {
-    if (trimmedPrompt === prevPromptRef.current) return;
-    prevPromptRef.current = trimmedPrompt;
+    if (rawPrompt === prevPromptRef.current) return;
+    prevPromptRef.current = rawPrompt;
 
     const remaining = DRAFT_SYNC_GRACE_MS - (Date.now() - lastFillAtRef.current);
-    const result = reconcileOptimisticOnPrompt({
-      optimistic: optimisticSelectionRef.current,
-      trimmedPrompt,
-      items: state.items,
+    const result = reconcileDraftOnPrompt({
+      managed: managedDraftRef.current,
+      prompt: rawPrompt,
+      items: activeItems,
       withinGrace: remaining > 0,
     });
     if (result.keepWaiting) {
@@ -401,48 +429,49 @@ function QuickReplyFooter({
     }
 
     clearReconcileTimer();
-    updateOptimistic(result.optimistic);
-  }, [clearReconcileTimer, scheduleReconcile, state.items, trimmedPrompt, updateOptimistic]);
+    updateManagedDraft(result.managed);
+  }, [activeItems, clearReconcileTimer, rawPrompt, scheduleReconcile, updateManagedDraft]);
 
-  const matchedPromptItems = matchSelectedItems(trimmedPrompt, state.items);
-  const activeSelected =
-    optimisticSelection !== null
-      ? sanitizeSelectedItems(optimisticSelection, state.items)
-      : matchedPromptItems;
+  const effectiveDraft = resolveEffectiveDraft(
+    stateMatchesAgent ? managedDraft : null,
+    rawPrompt,
+    activeItems,
+  );
+  const activeSelected = effectiveDraft.selected;
   const isMultiSelected = activeSelected.length > 1;
   const singleSelectedIdx =
-    activeSelected.length === 1 ? state.items.indexOf(activeSelected[0]) : -1;
+    activeSelected.length === 1 ? activeItems.indexOf(activeSelected[0]) : -1;
 
-  const hasCustomDraft =
-    optimisticSelection === null && trimmedPrompt.length > 0 && matchedPromptItems.length === 0;
+  const hasCustomDraft = effectiveDraft.baseDraft.length > 0;
   const canTabCycle = Boolean(
-    composer &&
-      state.items.length > 0 &&
+    stateMatchesAgent &&
+      composer &&
+      activeItems.length > 0 &&
       !hasCustomDraft &&
       !isMultiSelected &&
-      (singleSelectedIdx === -1 || state.items.length > 1),
+      (singleSelectedIdx === -1 || activeItems.length > 1),
   );
   const nextTabIdx = !canTabCycle
     ? -1
     : singleSelectedIdx === -1
       ? 0
-      : (singleSelectedIdx + 1) % state.items.length;
+      : (singleSelectedIdx + 1) % activeItems.length;
 
   const applySelection = useCallback(
     (nextSelected: string[]) => {
-      if (!composer) return;
-      const result = nextOptimisticAfterApply({
-        currentOptimistic: optimisticSelectionRef.current,
+      if (!composer || !stateMatchesAgent || activeItems.length === 0) return;
+      const result = applyDraftSelection({
+        currentManaged: managedDraftRef.current,
+        currentPrompt: composer.prompt,
         nextSelected,
-        latestPrompt: latestPromptRef.current,
-        items: state.items,
+        items: activeItems,
       });
-      if (result.optimistic === null) {
+      if (!result.managed || !result.managed.pending) {
         clearReconcileTimer();
-        updateOptimistic(null);
+        updateManagedDraft(result.managed);
       } else {
         lastFillAtRef.current = Date.now();
-        updateOptimistic(result.optimistic);
+        updateManagedDraft(result.managed);
         scheduleReconcile(DRAFT_SYNC_GRACE_MS + 20);
       }
       composer.setPrompt(result.nextPrompt);
@@ -450,32 +479,39 @@ function QuickReplyFooter({
         .focus({ selection: { start: result.nextPrompt.length, end: result.nextPrompt.length } })
         .catch(() => {});
     },
-    [clearReconcileTimer, composer, scheduleReconcile, state.items, updateOptimistic],
+    [
+      activeItems,
+      clearReconcileTimer,
+      composer,
+      scheduleReconcile,
+      stateMatchesAgent,
+      updateManagedDraft,
+    ],
   );
 
   const toggleCandidate = useCallback(
     (text: string) => {
-      if (!composer) return;
-      const optimistic = optimisticSelectionRef.current;
-      const currentSelected =
-        optimistic !== null
-          ? sanitizeSelectedItems(optimistic, state.items)
-          : matchSelectedItems(composer.prompt, state.items);
-      applySelection(toggleSelectedItem(currentSelected, text, state.items));
+      if (!composer || !stateMatchesAgent) return;
+      const effective = resolveEffectiveDraft(
+        managedDraftRef.current,
+        composer.prompt,
+        activeItems,
+      );
+      applySelection(toggleSelectedItem(effective.selected, text, activeItems));
     },
-    [applySelection, composer, state.items],
+    [activeItems, applySelection, composer, stateMatchesAgent],
   );
 
   const handleChipPress = useCallback(
     (text: string, event: GestureResponderEvent) => {
-      if (!composer) return;
+      if (!composer || !stateMatchesAgent) return;
       if (isShiftPressEvent(event, shiftHeldRef.current)) {
         toggleCandidate(text);
         return;
       }
       applySelection([text]);
     },
-    [applySelection, composer, toggleCandidate],
+    [applySelection, composer, stateMatchesAgent, toggleCandidate],
   );
 
   const suggestionsScope = useActionScope(SCOPE_SUGGESTIONS, {
@@ -485,34 +521,29 @@ function QuickReplyFooter({
   useActionHandler(
     ACTION_CYCLE_REPLY,
     () => {
-      if (!composer || state.items.length === 0) {
+      if (!composer || !stateMatchesAgent || activeItems.length === 0) {
         return { handled: false };
       }
       if (layout.platform === "web" && shouldDeclineTabOnWeb()) {
         return { handled: false };
       }
 
-      const currentPrompt = composer.prompt.trim();
-      const optimistic = optimisticSelectionRef.current;
-      const effectiveSelected =
-        optimistic !== null
-          ? sanitizeSelectedItems(optimistic, state.items)
-          : matchSelectedItems(currentPrompt, state.items);
-
-      if (effectiveSelected.length > 1) {
-        return { handled: false };
-      }
-      if (effectiveSelected.length === 0 && currentPrompt.length > 0 && optimistic === null) {
+      const effective = resolveEffectiveDraft(
+        managedDraftRef.current,
+        composer.prompt,
+        activeItems,
+      );
+      if (effective.baseDraft.length > 0 || effective.selected.length > 1) {
         return { handled: false };
       }
       const currentIdx =
-        effectiveSelected.length === 1 ? state.items.indexOf(effectiveSelected[0]) : -1;
-      if (currentIdx >= 0 && state.items.length <= 1) {
+        effective.selected.length === 1 ? activeItems.indexOf(effective.selected[0]) : -1;
+      if (currentIdx >= 0 && activeItems.length <= 1) {
         return { handled: false };
       }
 
-      const targetIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % state.items.length;
-      const target = state.items[targetIdx];
+      const targetIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % activeItems.length;
+      const target = activeItems[targetIdx];
       if (!target) return { handled: false };
       applySelection([target]);
     },
@@ -520,21 +551,23 @@ function QuickReplyFooter({
   );
 
   const handleDismiss = useCallback(() => {
-    const key = state.turnKey;
+    const key = activeTurnKey;
     clearReconcileTimer();
-    updateOptimistic(null);
+    updateManagedDraft(null);
     setState((prev) => ({ ...prev, items: [] }));
-    void dismiss({ agentId, turnKey: key }).catch(() => {});
-  }, [agentId, clearReconcileTimer, dismiss, state.turnKey, updateOptimistic]);
+    if (key) {
+      void dismiss({ agentId, turnKey: key }).catch(() => {});
+    }
+  }, [activeTurnKey, agentId, clearReconcileTimer, dismiss, updateManagedDraft]);
 
   const isRunning = agent?.status === "running";
   const showStatusDot = shouldShowStatusDot({
-    enabled: state.enabled,
-    attached: state.attached,
+    enabled: stateMatchesAgent ? state.enabled : false,
+    attached: stateMatchesAgent ? state.attached : false,
     running: isRunning,
-    showStatusDot: state.showStatusDot ?? true,
+    showStatusDot: stateMatchesAgent ? (state.showStatusDot ?? true) : false,
   });
-  const hasItems = state.items.length > 0;
+  const hasItems = activeItems.length > 0;
 
   if (!hasItems && !showStatusDot) return null;
 
@@ -566,7 +599,7 @@ function QuickReplyFooter({
       ]}
     >
       <View style={styles.chipsWrap}>
-        {state.items.map((text, idx) => {
+        {activeItems.map((text, idx) => {
           const selectionOrder = activeSelected.indexOf(text);
           const isSelected = selectionOrder !== -1;
           const showTabHint = shouldShowTabShortcut({
@@ -578,7 +611,7 @@ function QuickReplyFooter({
 
           return (
             <Pressable
-              key={`${state.turnKey}:${idx}`}
+              key={`${activeTurnKey}:${idx}`}
               delayLongPress={LONG_PRESS_DELAY_MS}
               onLongPress={() => toggleCandidate(text)}
               onPress={(event) => handleChipPress(text, event)}
@@ -997,7 +1030,7 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const BoundFooter = (props: PluginChatFooterItemProps) => (
-    <QuickReplyFooter {...props} onSyncEnabled={syncCodeBlockRenderer} />
+    <QuickReplyFooter key={props.agentId} {...props} onSyncEnabled={syncCodeBlockRenderer} />
   );
   const BoundSettings = (props: PluginSurfaceProps) => (
     <QuickReplySettings {...props} onSyncEnabled={syncCodeBlockRenderer} />

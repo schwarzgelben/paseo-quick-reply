@@ -5,6 +5,7 @@ import {
   extractGenUiFollowUps,
   extractUiSpecsFromMarkdown,
   GENUI_BLOCK_KIND,
+  GENUI_PLUGIN_ID,
   GENUI_PROMPT_MARKER,
   GENUI_RENDER_TOOL,
   hasInteractiveGenUi,
@@ -145,17 +146,48 @@ test("extractGenUiFollowUps extracts static literals, named prompts, and top-lev
 
   assert.deepEqual(
     extractGenUiFollowUps([
-      '// FollowUps(["Commented out"])\nCard("D", [Text("Use FollowUps([\\"Not real\\"])"), FollowUps(["rm -rf /", "Bearer super_secret_token_value_1234567890", "Safe follow-up", "safe follow-up"])])',
+      '// FollowUps(["Commented out"])\nCard("D", [Text("Use FollowUps([\\"Not real\\"])"), FollowUps(["rm -rf /", "rm -r ./example", "github_pat_11ABCDEF0123456789_abcdefghijklmnop", "Bidi \u202Espoof", "Bearer super_secret_token_value_1234567890", "Safe follow-up", "safe follow-up"])])',
     ]),
     ["Safe follow-up"],
   );
 });
 
-test("collectUiSpecsFromSlice reads both assistant ui fences and render_ui plugin blocks", () => {
+test("extractGenUiFollowUps ignores multiline block comments and dynamic chained expressions", () => {
+  // M9: block comment containing an assignment must not override real top-level binding.
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Real option"]\n/*\nx = ["Commented option"]\n*/\nCard("A", [FollowUps(x)])',
+    ]),
+    ["Real option"],
+  );
+
+  // M9: dynamic chained expressions on inline arrays or bindings must be rejected.
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'Card("B", [FollowUps(["Raw item"].map(f))])',
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Initial"]\nx = ["Raw item"].map(f)\nCard("C", [FollowUps(x)])',
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Initial"]\nx = computePrompts()\nCard("D", [FollowUps(x)])',
+    ]),
+    [],
+  );
+});
+
+test("collectUiSpecsFromSlice reads assistant ui fences and verifies genui pluginId on plugin blocks", () => {
   const specs = collectUiSpecsFromSlice([
     {
       item: {
         type: "plugin",
+        pluginId: GENUI_PLUGIN_ID,
         kind: GENUI_BLOCK_KIND,
         data: { language: "ui", code: 'Card("From tool", [Plan([{title: "A"}])])' },
       },
@@ -163,6 +195,22 @@ test("collectUiSpecsFromSlice reads both assistant ui fences and render_ui plugi
     {
       item: {
         type: "plugin",
+        pluginId: "other-plugin",
+        kind: GENUI_BLOCK_KIND,
+        data: { language: "ui", code: 'Card("Spoofed", [Form([])])' },
+      },
+    },
+    {
+      item: {
+        type: "plugin",
+        kind: GENUI_BLOCK_KIND,
+        data: { language: "ui", code: 'Card("Missing pluginId", [Form([])])' },
+      },
+    },
+    {
+      item: {
+        type: "plugin",
+        pluginId: GENUI_PLUGIN_ID,
         kind: GENUI_BLOCK_KIND,
         data: { language: "app", code: "<html><body>App</body></html>" },
       },
@@ -176,5 +224,6 @@ test("collectUiSpecsFromSlice reads both assistant ui fences and render_ui plugi
   ]);
 
   assert.equal(specs.length, 2);
+  assert.equal(specs[0], 'Card("From tool", [Plan([{title: "A"}])])');
   assert.equal(hasInteractiveGenUi(specs), true);
 });

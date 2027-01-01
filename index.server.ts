@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { buildSystemInstruction, extractReplies, PROMPT_TAG } from "./shared/extract.ts";
 import {
@@ -9,6 +10,7 @@ import {
   pickLatestGenUiBlockKey,
 } from "./shared/genui.ts";
 import {
+  MAX_TURN_KEY_LEN,
   quickReplySettings,
   suggestionsDismissRpc,
   suggestionsWatchSub,
@@ -38,6 +40,7 @@ interface TimelineEntry {
   turnId?: string | null;
   item: {
     type: string;
+    pluginId?: unknown;
     text?: unknown;
     messageId?: unknown;
     kind?: unknown;
@@ -45,8 +48,24 @@ interface TimelineEntry {
   };
 }
 
+interface AgentSnapshotLike {
+  status?: unknown;
+  background?: unknown;
+  labels?: Readonly<Record<string, string>>;
+}
+
+function normalizeTurnKey(raw: string): string {
+  if (!raw || raw.length <= MAX_TURN_KEY_LEN) return raw;
+  const hash = createHash("sha256").update(raw).digest("hex").slice(0, 32);
+  return `${raw.slice(0, MAX_TURN_KEY_LEN - hash.length - 1)}#${hash}`;
+}
+
 function isExcludedLabels(labels: Readonly<Record<string, string>> | undefined): boolean {
   return Boolean(labels?.["paseo.parent-agent-id"] || labels?.["paseo-bots.asked-by"]);
+}
+
+function isEligibleAgent(agent: AgentSnapshotLike): boolean {
+  return !agent.background && !isExcludedLabels(agent.labels);
 }
 
 function findLastUserIndex(entries: readonly TimelineEntry[], endExclusive: number): number {
@@ -54,6 +73,15 @@ function findLastUserIndex(entries: readonly TimelineEntry[], endExclusive: numb
     if (entries[i]!.item.type === "user_message") return i;
   }
   return -1;
+}
+
+function needsOlderEntriesForCurrentTurn(entries: readonly TimelineEntry[]): boolean {
+  let idx = findLastUserIndex(entries, entries.length);
+  if (idx < 0) return true;
+  while (idx >= 0 && isGenUiRepairMessage(entries[idx]!.item.text)) {
+    idx = findLastUserIndex(entries, idx);
+  }
+  return idx < 0;
 }
 
 function filterTurnSlice(
@@ -75,12 +103,13 @@ function pickAssistantFromSlice(
       entry.item.text.trim().length > 0,
   );
   if (!assistant || typeof assistant.item.text !== "string") return null;
-  const key =
+  const key = normalizeTurnKey(
     (typeof assistant.item.messageId === "string" && assistant.item.messageId) ||
-    (typeof assistant.turnId === "string" && assistant.turnId) ||
-    (typeof assistant.seqEnd === "number" ? `seq:${assistant.seqEnd}` : null) ||
-    fallbackTurnId ||
-    "0";
+      (typeof assistant.turnId === "string" && assistant.turnId) ||
+      (typeof assistant.seqEnd === "number" ? `seq:${assistant.seqEnd}` : null) ||
+      fallbackTurnId ||
+      "0",
+  );
   return { turnKey: key, text: assistant.item.text };
 }
 
@@ -130,11 +159,12 @@ function resolveTurnSuggestions(
     const latestFollowUps = extractGenUiFollowUps(latestUiSpecs);
     if (latestFollowUps.length > 0) {
       return {
-        turnKey:
+        turnKey: normalizeTurnKey(
           latestAssistant?.turnKey ||
-          pickLatestGenUiBlockKey(latestSlice, turnId) ||
-          turnId ||
-          "0",
+            pickLatestGenUiBlockKey(latestSlice, turnId) ||
+            turnId ||
+            "0",
+        ),
         items: latestFollowUps,
         attachedSignal: false,
       };
@@ -175,7 +205,9 @@ function resolveTurnSuggestions(
         const prevFollowUps = extractGenUiFollowUps(prevUiSpecs);
         if (prevFollowUps.length > 0) {
           return {
-            turnKey: prevAssistant?.turnKey || pickLatestGenUiBlockKey(prevSlice, null) || "0",
+            turnKey: normalizeTurnKey(
+              prevAssistant?.turnKey || pickLatestGenUiBlockKey(prevSlice, null) || "0",
+            ),
             items: prevFollowUps,
             attachedSignal: false,
           };
@@ -200,6 +232,9 @@ export default function contribute(server: PluginServerContext) {
     genUiAutoYield: true,
     genUiFollowUpsFallback: true,
   };
+  let prefsLoaded = false;
+  let receivedSubscribeUpdate = false;
+  let appliedRevision = -1;
   let globalEpoch = 0;
   let nextRefreshToken = 0;
 
@@ -209,8 +244,10 @@ export default function contribute(server: PluginServerContext) {
   const dismissedKeys = new Map<string, string>();
   const refreshTokens = new Map<string, number>();
   const inFlightRefreshes = new Map<string, { token: number; epoch: number }>();
-  const subscribers = new Map<string, Set<PushFn>>();
-  const subscriberPaseo = new Map<string, PaseoApi>();
+  const subscribers = new Map<string, Map<PushFn, PaseoApi>>();
+
+  const getSubscriberPaseo = (agentId: string): PaseoApi | undefined =>
+    subscribers.get(agentId)?.values().next().value;
 
   const invalidateAgent = (agentId: string): number => {
     const token = ++nextRefreshToken;
@@ -250,7 +287,7 @@ export default function contribute(server: PluginServerContext) {
     const subs = subscribers.get(agentId);
     if (!subs || subs.size === 0) return;
     const payload = buildPayload(agentId);
-    for (const push of subs) {
+    for (const push of subs.keys()) {
       void Promise.resolve(push(payload)).catch(() => {});
     }
   };
@@ -281,13 +318,24 @@ export default function contribute(server: PluginServerContext) {
     broadcast(agentId);
   };
 
+  const verifyAgentAccess = async (
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<AgentSnapshotLike | null> => {
+    try {
+      const snapshot = await paseo.agents.ref(agentId).refresh();
+      return (snapshot?.agent as AgentSnapshotLike | undefined) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
   const ensureEligible = async (paseo: PaseoApi, agentId: string): Promise<boolean> => {
     if (excludedAgents.has(agentId)) return false;
     if (attachedAgents.has(agentId)) return true;
-    const snapshot = await paseo.agents.ref(agentId).refresh().catch(() => null);
-    const agent = snapshot?.agent;
+    const agent = await verifyAgentAccess(paseo, agentId);
     if (!agent) return false;
-    if (agent.background || isExcludedLabels(agent.labels)) {
+    if (!isEligibleAgent(agent)) {
       excludedAgents.add(agentId);
       return false;
     }
@@ -324,12 +372,40 @@ export default function contribute(server: PluginServerContext) {
       });
       if (!isTokenCurrent(agentId, token, epoch)) return;
       if (page.error || !Array.isArray(page.entries)) return;
-      const entries = page.entries as readonly TimelineEntry[];
-      const resolved = resolveTurnSuggestions(entries, turnId, {
+
+      let combinedEntries = [...(page.entries as readonly TimelineEntry[])];
+      let hasOlder = Boolean(page.hasOlder);
+      let cursor = page.startCursor ?? null;
+      let pagesWalked = 0;
+
+      // M8: If a long tool-call turn pushed the turn start (and earlier GenUI cards) past
+      // the tail window, walk back within the pagination budget before resolving suggestions.
+      while (
+        needsOlderEntriesForCurrentTurn(combinedEntries) &&
+        hasOlder &&
+        cursor != null &&
+        pagesWalked < MAX_ATTACHED_LOOKBACK_PAGES
+      ) {
+        const older = await paseo.agents.ref(agentId).timeline.refetch({
+          direction: "before",
+          cursor,
+          limit: ATTACHED_LOOKBACK_PAGE_LIMIT,
+        });
+        if (!isTokenCurrent(agentId, token, epoch)) return;
+        if (older.error || !Array.isArray(older.entries) || older.entries.length === 0) break;
+        combinedEntries = [...(older.entries as readonly TimelineEntry[]), ...combinedEntries];
+        pagesWalked += 1;
+        hasOlder = Boolean(older.hasOlder);
+        const nextCursor = older.startCursor ?? null;
+        if (nextCursor === cursor) break;
+        cursor = nextCursor;
+      }
+
+      const resolved = resolveTurnSuggestions(combinedEntries, turnId, {
         genUiAutoYield: prefs.genUiAutoYield,
         genUiFollowUpsFallback: prefs.genUiFollowUpsFallback,
       });
-      let foundAttached = resolved.attachedSignal || hasAttachedSignalInEntries(entries);
+      let foundAttached = resolved.attachedSignal || hasAttachedSignalInEntries(combinedEntries);
       if (foundAttached) {
         markAttached(agentId);
       }
@@ -341,12 +417,9 @@ export default function contribute(server: PluginServerContext) {
         setSuggestions(agentId, { turnKey: resolved.turnKey, items: resolved.items });
       }
 
-      // If a long tool-call turn pushed earlier next-replies beyond the tail window,
-      // walk back at most a couple of older pages to recover attached status after reload.
+      // Continue remaining lookback budget only if attached status is still unrecovered.
       if (!foundAttached && !attachedAgents.has(agentId)) {
-        let hasOlder = Boolean(page.hasOlder);
-        let cursor = page.startCursor ?? null;
-        for (let step = 0; step < MAX_ATTACHED_LOOKBACK_PAGES && hasOlder && cursor != null; step++) {
+        while (pagesWalked < MAX_ATTACHED_LOOKBACK_PAGES && hasOlder && cursor != null) {
           const older = await paseo.agents.ref(agentId).timeline.refetch({
             direction: "before",
             cursor,
@@ -354,6 +427,7 @@ export default function contribute(server: PluginServerContext) {
           });
           if (!isTokenCurrent(agentId, token, epoch)) return;
           if (older.error || !Array.isArray(older.entries) || older.entries.length === 0) break;
+          pagesWalked += 1;
           if (hasAttachedSignalInEntries(older.entries as readonly TimelineEntry[])) {
             markAttached(agentId);
             foundAttached = true;
@@ -390,107 +464,178 @@ export default function contribute(server: PluginServerContext) {
       prev.genUiFollowUpsFallback !== next.genUiFollowUpsFallback;
 
     if (!next.enabled) {
-      if (enabledChanged) {
+      if (enabledChanged || resolveBehaviorChanged) {
         globalEpoch += 1;
         store.clear();
       }
-      if (enabledChanged || dotChanged) {
+      if (enabledChanged || dotChanged || resolveBehaviorChanged) {
         for (const agentId of subscribers.keys()) broadcast(agentId);
       }
       return;
     }
 
-    if (enabledChanged || dotChanged) {
+    if (resolveBehaviorChanged) {
+      // M4: Invalidate cached suggestions for all agents (including offline ones) so
+      // future resubscriptions recompute under the updated GenUI toggles.
+      globalEpoch += 1;
+      store.clear();
+    }
+
+    if (enabledChanged || dotChanged || resolveBehaviorChanged) {
       for (const agentId of subscribers.keys()) broadcast(agentId);
     }
 
     if (resolveBehaviorChanged || enabledChanged) {
-      for (const [agentId, paseo] of subscriberPaseo.entries()) {
+      for (const agentId of subscribers.keys()) {
         if (excludedAgents.has(agentId)) continue;
-        void paseo.agents
-          .ref(agentId)
-          .refresh()
-          .then((snapshot) => {
-            if (!prefs.enabled || excludedAgents.has(agentId)) return;
-            if (snapshot?.agent?.status === "idle") {
-              void refreshFromTimeline(paseo, agentId, null, { skipEligibilityCheck: true });
-            }
-          })
-          .catch(() => {});
+        const paseo = getSubscriberPaseo(agentId);
+        if (!paseo) continue;
+        const observedToken = refreshTokens.get(agentId) ?? invalidateAgent(agentId);
+        const observedEpoch = globalEpoch;
+        void verifyAgentAccess(paseo, agentId).then((agent) => {
+          if (!agent) return;
+          if (!isEligibleAgent(agent)) {
+            excludedAgents.add(agentId);
+            setSuggestions(agentId, null);
+            return;
+          }
+          const stillValid =
+            prefs.enabled &&
+            observedEpoch === globalEpoch &&
+            refreshTokens.get(agentId) === observedToken &&
+            !excludedAgents.has(agentId) &&
+            !hasActiveRefresh(agentId) &&
+            Boolean(subscribers.get(agentId)?.size);
+          if (!stillValid) return;
+          if (agent.status === "idle") {
+            const activePaseo = getSubscriberPaseo(agentId) ?? paseo;
+            void refreshFromTimeline(activePaseo, agentId, null, {
+              skipEligibilityCheck: true,
+            });
+          }
+        });
       }
     }
   };
 
-  void settings.read().then((state) => {
-    if (state.status === "ready") {
-      applyPreferences(state.values);
+  const applySettingsState = (
+    state: { status?: unknown; values?: Partial<QuickReplyPreferences>; revision?: unknown },
+    source: "read" | "subscribe",
+  ) => {
+    if (source === "read" && receivedSubscribeUpdate) return;
+    if (source === "subscribe") {
+      if (state.status !== "ready") return;
+      receivedSubscribeUpdate = true;
     }
-  });
+    if (state.status !== "ready" || !state.values) {
+      prefsLoaded = true;
+      applyPreferences({ enabled: false });
+      return;
+    }
+    if (typeof state.revision === "number") {
+      if (state.revision < appliedRevision) return;
+      appliedRevision = state.revision;
+    }
+    prefsLoaded = true;
+    applyPreferences(state.values);
+  };
+
+  const prefsReady = Promise.resolve()
+    .then(() => settings.read())
+    .then((state) => {
+      applySettingsState(
+        state as { status?: unknown; values?: Partial<QuickReplyPreferences>; revision?: unknown },
+        "read",
+      );
+    })
+    .catch(() => {
+      if (!receivedSubscribeUpdate) {
+        prefsLoaded = true;
+        applyPreferences({ enabled: false });
+      }
+    });
+
+  const ensurePrefsReady = async () => {
+    if (!prefsLoaded) {
+      await prefsReady;
+    }
+  };
 
   const unsubSettings = settings.subscribe((state) => {
-    if (state.status !== "ready") return;
-    applyPreferences(state.values);
+    applySettingsState(
+      state as { status?: unknown; values?: Partial<QuickReplyPreferences>; revision?: unknown },
+      "subscribe",
+    );
   });
 
   server.handle(suggestionsWatchSub, async ({ agentId }, ctx) => {
+    await ensurePrefsReady();
+
+    // Always bind a non-undefined token so close/archive/turn.before invalidates this recovery check.
+    const observedToken = refreshTokens.get(agentId) ?? invalidateAgent(agentId);
+    const observedEpoch = globalEpoch;
+    const agent = await verifyAgentAccess(ctx.paseo, agentId);
+    if (!agent) {
+      throw new Error(`Agent not accessible: ${agentId}`);
+    }
+    if (!isEligibleAgent(agent)) {
+      excludedAgents.add(agentId);
+    }
+
     let subs = subscribers.get(agentId);
     if (!subs) {
-      subs = new Set();
+      subs = new Map();
       subscribers.set(agentId, subs);
     }
-    subs.add(ctx.push);
-    subscriberPaseo.set(agentId, ctx.paseo);
+    subs.set(ctx.push, ctx.paseo);
 
-    await ctx.push(buildPayload(agentId));
-    if (
-      prefs.enabled &&
-      !store.has(agentId) &&
-      !excludedAgents.has(agentId) &&
-      !hasActiveRefresh(agentId)
-    ) {
-      // Always bind a non-undefined token so close/archive (which deletes the token) invalidates this check.
-      const observedToken = refreshTokens.get(agentId) ?? invalidateAgent(agentId);
-      const observedEpoch = globalEpoch;
-      const snapshot = await ctx.paseo.agents.ref(agentId).refresh().catch(() => null);
-      const stillValid =
-        prefs.enabled &&
-        observedEpoch === globalEpoch &&
-        refreshTokens.get(agentId) === observedToken &&
-        !store.has(agentId) &&
-        !excludedAgents.has(agentId) &&
-        !hasActiveRefresh(agentId) &&
-        Boolean(subscribers.get(agentId)?.has(ctx.push));
-      if (stillValid) {
-        const agent = snapshot?.agent;
-        if (agent) {
-          if (agent.background || isExcludedLabels(agent.labels)) {
-            excludedAgents.add(agentId);
-          } else if (agent.status === "idle") {
-            void refreshFromTimeline(ctx.paseo, agentId, null, {
-              skipEligibilityCheck: true,
-            });
-          }
-        }
-      }
-    }
-
-    return () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       const current = subscribers.get(agentId);
       if (!current) return;
       current.delete(ctx.push);
       if (current.size === 0) {
         subscribers.delete(agentId);
-        subscriberPaseo.delete(agentId);
       }
     };
+
+    try {
+      await ctx.push(buildPayload(agentId));
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+
+    const stillValid =
+      prefs.enabled &&
+      observedEpoch === globalEpoch &&
+      refreshTokens.get(agentId) === observedToken &&
+      !store.has(agentId) &&
+      !excludedAgents.has(agentId) &&
+      !hasActiveRefresh(agentId) &&
+      Boolean(subscribers.get(agentId)?.has(ctx.push));
+
+    if (stillValid && agent.status === "idle") {
+      void refreshFromTimeline(ctx.paseo, agentId, null, {
+        skipEligibilityCheck: true,
+      });
+    }
+
+    return cleanup;
   });
 
-  server.handle(suggestionsDismissRpc, ({ agentId, turnKey }) => {
+  server.handle(suggestionsDismissRpc, async ({ agentId, turnKey }, ctx) => {
+    await ensurePrefsReady();
+    if (!turnKey) return false;
+    const agent = await verifyAgentAccess(ctx.paseo, agentId);
+    if (!agent) return false;
     const current = store.get(agentId);
-    if (current && turnKey && current.turnKey !== turnKey) {
+    if (current && current.turnKey !== turnKey) {
       return false;
     }
-    if (turnKey) dismissedKeys.set(agentId, turnKey);
+    dismissedKeys.set(agentId, turnKey);
     if (!current) return false;
     invalidateAgent(agentId);
     setSuggestions(agentId, null);
@@ -510,6 +655,7 @@ export default function contribute(server: PluginServerContext) {
 
   const stops = [
     server.addHook("agent.open.before", async ({ request }) => {
+      await ensurePrefsReady();
       if (request.background || isExcludedLabels(request.labels)) {
         excludedAgents.add(request.agentId);
         return;
@@ -536,6 +682,7 @@ export default function contribute(server: PluginServerContext) {
       setSuggestions(agent.id, null);
     }),
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
+      await ensurePrefsReady();
       if (agent.background || agent.parentAgentId || excludedAgents.has(agent.id)) return;
       if (outcome.kind !== "completed") {
         invalidateAgent(agent.id);
@@ -563,6 +710,5 @@ export default function contribute(server: PluginServerContext) {
     refreshTokens.clear();
     inFlightRefreshes.clear();
     subscribers.clear();
-    subscriberPaseo.clear();
   };
 }

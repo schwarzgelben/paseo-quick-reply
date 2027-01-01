@@ -1,6 +1,7 @@
 import { sanitizeCandidates } from "./extract.ts";
 
 export const GENUI_PROMPT_MARKER = "[paseo-plugin-genui]";
+export const GENUI_PLUGIN_ID = "genui";
 export const GENUI_RENDER_TOOL = "render_ui";
 export const GENUI_BLOCK_KIND = "genui-block";
 export const GENUI_REPAIR_MARKER = "[genui]";
@@ -28,6 +29,7 @@ export interface GenUiTimelineEntryLike {
   turnId?: string | null;
   item: {
     type: string;
+    pluginId?: unknown;
     text?: unknown;
     kind?: unknown;
     data?: unknown;
@@ -104,6 +106,7 @@ export function extractUiSpecsFromMarkdown(markdown: string): string[] {
 
 export function extractPluginGenUiSpec(item: GenUiTimelineEntryLike["item"]): string | null {
   if (item.type !== "plugin" || item.kind !== GENUI_BLOCK_KIND) return null;
+  if (item.pluginId !== GENUI_PLUGIN_ID) return null;
   if (!item.data || typeof item.data !== "object") return null;
   const data = item.data as { language?: unknown; code?: unknown };
   if (data.language !== "ui" || typeof data.code !== "string") return null;
@@ -269,7 +272,10 @@ function skipBalancedExpression(source: string, start: number, stopChars: string
   return i;
 }
 
-function parseStringArrayLiteral(source: string, openBracketIdx: number): { items: string[]; end: number } {
+function parseStringArrayLiteral(
+  source: string,
+  openBracketIdx: number,
+): { items: string[]; end: number; closed: boolean } {
   const items: string[] = [];
   let i = openBracketIdx + 1;
 
@@ -277,7 +283,7 @@ function parseStringArrayLiteral(source: string, openBracketIdx: number): { item
     i = skipWsAndComments(source, i);
     if (i >= source.length) break;
     if (source[i] === "]") {
-      return { items, end: i + 1 };
+      return { items, end: i + 1, closed: true };
     }
     if (source[i] === ",") {
       i += 1;
@@ -301,7 +307,7 @@ function parseStringArrayLiteral(source: string, openBracketIdx: number): { item
     i = skipBalancedExpression(source, i, ",]");
   }
 
-  return { items, end: i };
+  return { items, end: i, closed: false };
 }
 
 /**
@@ -518,40 +524,127 @@ export function hasInteractiveGenUi(specs: readonly string[]): boolean {
   return specs.some(isInteractiveGenUiSpec);
 }
 
+function skipHorizontalWsAndComments(source: string, start: number): number {
+  let i = start;
+  while (i < source.length) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    if (ch === " " || ch === "\t") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n") i += 1;
+      break;
+    }
+    if (ch === "/" && next === "*") {
+      let end = i + 2;
+      let hasNewline = false;
+      while (end < source.length && !(source[end] === "*" && source[end + 1] === "/")) {
+        if (source[end] === "\n") hasNewline = true;
+        end += 1;
+      }
+      i = Math.min(end + 2, source.length);
+      if (hasNewline) break;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
 function collectTopLevelStringListBindings(spec: string): Map<string, string[]> {
   const bindings = new Map<string, string[]>();
-  const normalized = spec.replace(/\r\n?/g, "\n");
-  const lines = normalized.split("\n");
-  let offset = 0;
+  const source = spec.replace(/\r\n?/g, "\n");
+  let i = 0;
   let paren = 0;
   let bracket = 0;
   let brace = 0;
+  let atStmtStart = true;
 
-  for (const line of lines) {
-    const atTopLevel = paren === 0 && bracket === 0 && brace === 0;
-    if (atTopLevel) {
-      const match = /^[ \t]*([A-Za-z_$][A-Za-z0-9_$]*)[ \t]*=(?!=)[ \t]*(\[)/.exec(line);
-      if (match) {
-        const name = match[1]!;
-        const bracketPos = offset + match[0]!.length - 1;
-        const parsed = parseStringArrayLiteral(normalized, bracketPos);
-        if (parsed.items.length > 0) {
-          bindings.set(name, parsed.items);
-        }
+  while (i < source.length) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+
+    if (ch === " " || ch === "\t") {
+      i += 1;
+      continue;
+    }
+    if (ch === "\n" || ch === ";") {
+      atStmtStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
+        if (source[i] === "\n") atStmtStart = true;
+        i += 1;
       }
+      i = Math.min(i + 2, source.length);
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      atStmtStart = false;
+      i = readStringLiteral(source, i).end;
+      continue;
     }
 
-    // Track nesting across lines while ignoring strings/comments.
-    const stripped = stripStringsAndComments(line);
-    for (const ch of stripped) {
-      if (ch === "(") paren += 1;
-      else if (ch === ")" && paren > 0) paren -= 1;
-      else if (ch === "[") bracket += 1;
-      else if (ch === "]" && bracket > 0) bracket -= 1;
-      else if (ch === "{") brace += 1;
-      else if (ch === "}" && brace > 0) brace -= 1;
+    if (paren === 0 && bracket === 0 && brace === 0 && atStmtStart && isIdentStart(ch)) {
+      const start = i;
+      let end = i + 1;
+      while (end < source.length && isIdentPart(source[end]!)) end += 1;
+      const name = source.slice(start, end);
+      const eqIdx = skipHorizontalWsAndComments(source, end);
+      if (
+        source[eqIdx] === "=" &&
+        source[eqIdx + 1] !== "=" &&
+        source[eqIdx + 1] !== ">"
+      ) {
+        const rhsIdx = skipWsAndComments(source, eqIdx + 1);
+        if (source[rhsIdx] === "[") {
+          const parsed = parseStringArrayLiteral(source, rhsIdx);
+          const afterArr = skipHorizontalWsAndComments(source, parsed.end);
+          const isStaticStmtEnd =
+            afterArr >= source.length ||
+            source[afterArr] === "\n" ||
+            source[afterArr] === ";";
+          if (parsed.closed && isStaticStmtEnd && parsed.items.length > 0) {
+            bindings.set(name, parsed.items);
+            i = afterArr;
+            atStmtStart = false;
+            continue;
+          }
+          // Dynamic chained expression (e.g. `x = ["raw"].map(f)`) invalidates any earlier static binding.
+          bindings.delete(name);
+          i = parsed.end;
+          atStmtStart = false;
+          continue;
+        }
+        bindings.delete(name);
+        i = eqIdx + 1;
+        atStmtStart = false;
+        continue;
+      }
+      atStmtStart = false;
+      i = end;
+      continue;
     }
-    offset += line.length + 1;
+
+    atStmtStart = false;
+    if (ch === "(") paren += 1;
+    else if (ch === ")" && paren > 0) paren -= 1;
+    else if (ch === "[") bracket += 1;
+    else if (ch === "]" && bracket > 0) bracket -= 1;
+    else if (ch === "{") brace += 1;
+    else if (ch === "}" && brace > 0) brace -= 1;
+    i += 1;
   }
 
   return bindings;
@@ -615,7 +708,12 @@ export function extractGenUiFollowUps(specs: readonly string[]): string[] {
 
       if (spec[argIdx] === "[") {
         const parsed = parseStringArrayLiteral(spec, argIdx);
-        raw.push(...parsed.items);
+        const afterArr = skipWsAndComments(spec, parsed.end);
+        if (parsed.closed && (spec[afterArr] === "," || spec[afterArr] === ")")) {
+          raw.push(...parsed.items);
+          i = afterArr;
+          continue;
+        }
         i = parsed.end;
         continue;
       }

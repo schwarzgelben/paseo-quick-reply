@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyDraftSelection,
+  composePrompt,
   formatSelectedPrompt,
   isSameSelection,
-  matchSelectedItems,
-  nextOptimisticAfterApply,
-  reconcileOptimisticOnPrompt,
+  reconcileDraftOnPrompt,
+  resolveEffectiveDraft,
   sanitizeSelectedItems,
+  settleDraftAfterGrace,
   toggleSelectedItem,
 } from "./shared/selection.ts";
 
@@ -43,26 +45,6 @@ test("toggleSelectedItem ignores stale or unknown candidates", () => {
   assert.deepEqual(ignored, [ITEMS[0]]);
 });
 
-test("matchSelectedItems reconstructs single and multi-line selections", () => {
-  assert.deepEqual(matchSelectedItems("", ITEMS), []);
-  assert.deepEqual(matchSelectedItems("   \n  ", ITEMS), []);
-  assert.deepEqual(matchSelectedItems(`  ${ITEMS[1]}  `, ITEMS), [ITEMS[1]]);
-  assert.deepEqual(
-    matchSelectedItems(`${ITEMS[2]}\n${ITEMS[0]}`, ITEMS),
-    [ITEMS[2], ITEMS[0]],
-  );
-  assert.deepEqual(
-    matchSelectedItems(`${ITEMS[0]}\r\n\r\n${ITEMS[1]}\r\n`, ITEMS),
-    [ITEMS[0], ITEMS[1]],
-  );
-});
-
-test("matchSelectedItems returns empty array for custom drafts or duplicates", () => {
-  assert.deepEqual(matchSelectedItems("Run something custom", ITEMS), []);
-  assert.deepEqual(matchSelectedItems(`${ITEMS[0]}\nAlso check logs`, ITEMS), []);
-  assert.deepEqual(matchSelectedItems(`${ITEMS[0]}\n${ITEMS[0]}`, ITEMS), []);
-});
-
 test("sanitizeSelectedItems and isSameSelection behave deterministically", () => {
   assert.deepEqual(
     sanitizeSelectedItems([ITEMS[1], "stale", ITEMS[1], ITEMS[0]], ITEMS),
@@ -73,76 +55,257 @@ test("sanitizeSelectedItems and isSameSelection behave deterministically", () =>
   assert.equal(isSameSelection([ITEMS[0]], []), false);
 });
 
-test("rapid Shift+click toggle-off keeps optimistic empty state against delayed draft echo", () => {
-  // Composer starts empty. First Shift+click selects ITEMS[0] before host echoes draft.
-  let latestPrompt = "";
-  const first = nextOptimisticAfterApply({
-    currentOptimistic: null,
-    nextSelected: toggleSelectedItem([], ITEMS[0], ITEMS),
-    latestPrompt,
+test("H1: hand-typed draft whose last line matches a candidate is preserved verbatim on click", () => {
+  const handTyped = `先别提交\n${ITEMS[1]}`;
+
+  // No prior plugin write -> whole text is user's baseDraft, nothing is treated as selected.
+  const initial = resolveEffectiveDraft(null, handTyped, ITEMS);
+  assert.deepEqual(initial, { baseDraft: handTyped, selected: [], isManaged: false });
+
+  // Clicking ITEMS[0] appends below without deleting the hand-typed ITEMS[1] line.
+  const clicked = applyDraftSelection({
+    currentManaged: null,
+    currentPrompt: handTyped,
+    nextSelected: [ITEMS[0]],
     items: ITEMS,
   });
-  assert.deepEqual(first.optimistic, [ITEMS[0]]);
-  assert.equal(first.nextPrompt, ITEMS[0]);
+  assert.equal(clicked.nextPrompt, `${handTyped}\n${ITEMS[0]}`);
+  assert.equal(clicked.baseDraft, handTyped);
 
-  // Second rapid Shift+click toggles ITEMS[0] back off while latestPrompt is still "".
-  const second = nextOptimisticAfterApply({
-    currentOptimistic: first.optimistic,
-    nextSelected: toggleSelectedItem(first.optimistic ?? [], ITEMS[0], ITEMS),
-    latestPrompt,
-    items: ITEMS,
-  });
-  assert.deepEqual(second.optimistic, []);
-  assert.equal(second.nextPrompt, "");
-
-  // Host now echoes the stale first write (ITEMS[0]) within the grace window.
-  latestPrompt = ITEMS[0];
-  const afterStaleEcho = reconcileOptimisticOnPrompt({
-    optimistic: second.optimistic,
-    trimmedPrompt: latestPrompt,
-    items: ITEMS,
-    withinGrace: true,
-  });
-  assert.equal(afterStaleEcho.keepWaiting, true);
-  assert.deepEqual(afterStaleEcho.optimistic, []);
-
-  // User Shift+clicks ITEMS[1] before "" echo arrives; must select only ITEMS[1], not ITEMS[0]+ITEMS[1].
-  const third = nextOptimisticAfterApply({
-    currentOptimistic: afterStaleEcho.optimistic,
-    nextSelected: toggleSelectedItem(afterStaleEcho.optimistic ?? [], ITEMS[1], ITEMS),
-    latestPrompt,
-    items: ITEMS,
-  });
-  assert.deepEqual(third.optimistic, [ITEMS[1]]);
-  assert.equal(third.nextPrompt, ITEMS[1]);
-
-  // Once the host echoes ITEMS[1], optimistic tracking settles back to null.
-  const settled = reconcileOptimisticOnPrompt({
-    optimistic: third.optimistic,
-    trimmedPrompt: ITEMS[1],
+  // Settling after echo retains provenance so switching only replaces the appended suffix.
+  const settled = reconcileDraftOnPrompt({
+    managed: clicked.managed,
+    prompt: clicked.nextPrompt,
     items: ITEMS,
     withinGrace: true,
   });
   assert.equal(settled.keepWaiting, false);
-  assert.equal(settled.optimistic, null);
+  assert.equal(settled.managed?.baseDraft, handTyped);
+  assert.deepEqual(settled.managed?.selected, [ITEMS[0]]);
+
+  // Switching to ITEMS[2] keeps the user's hand-typed ITEMS[1] intact.
+  const switched = applyDraftSelection({
+    currentManaged: settled.managed,
+    currentPrompt: clicked.nextPrompt,
+    nextSelected: [ITEMS[2]],
+    items: ITEMS,
+  });
+  assert.equal(switched.nextPrompt, `${handTyped}\n${ITEMS[2]}`);
+
+  // Hand-typed prompt equal to a single candidate is also treated as custom baseDraft (not Tab-cyclable).
+  const identicalHandTyped = resolveEffectiveDraft(null, ITEMS[0], ITEMS);
+  assert.deepEqual(identicalHandTyped, {
+    baseDraft: ITEMS[0],
+    selected: [],
+    isManaged: false,
+  });
 });
 
-test("reconcileOptimisticOnPrompt immediately yields to custom user typing or grace expiry", () => {
-  const typed = reconcileOptimisticOnPrompt({
-    optimistic: [ITEMS[0]],
-    trimmedPrompt: "custom draft",
+test("H2: composePrompt and toggling all selections off restore original draft byte-for-byte", () => {
+  const drafts = [
+    "a\r\nb\r\n\r\n   ",
+    "先别推送\n",
+    "先别推送\r\n",
+    "   ",
+    "  indented line\n\nsecond paragraph",
+  ];
+
+  for (const original of drafts) {
+    const appended = applyDraftSelection({
+      currentManaged: null,
+      currentPrompt: original,
+      nextSelected: [ITEMS[0]],
+      items: ITEMS,
+    });
+    const expectedSep = original.endsWith("\n") || original.endsWith("\r") ? "" : "\n";
+    assert.equal(appended.nextPrompt, `${original}${expectedSep}${ITEMS[0]}`);
+
+    const settled = reconcileDraftOnPrompt({
+      managed: appended.managed,
+      prompt: appended.nextPrompt,
+      items: ITEMS,
+      withinGrace: true,
+    });
+
+    // Multi-select a second candidate, then toggle both off -> must match `original` verbatim.
+    const multi = applyDraftSelection({
+      currentManaged: settled.managed,
+      currentPrompt: appended.nextPrompt,
+      nextSelected: toggleSelectedItem(settled.managed?.selected ?? [], ITEMS[2], ITEMS),
+      items: ITEMS,
+    });
+    assert.equal(multi.nextPrompt, `${original}${expectedSep}${ITEMS[0]}\n${ITEMS[2]}`);
+
+    const multiSettled = reconcileDraftOnPrompt({
+      managed: multi.managed,
+      prompt: multi.nextPrompt,
+      items: ITEMS,
+      withinGrace: true,
+    });
+
+    const removedAll = applyDraftSelection({
+      currentManaged: multiSettled.managed,
+      currentPrompt: multi.nextPrompt,
+      nextSelected: [],
+      items: ITEMS,
+    });
+    assert.equal(removedAll.nextPrompt, original);
+    assert.equal(composePrompt(original, []), original);
+
+    const restored = reconcileDraftOnPrompt({
+      managed: removedAll.managed,
+      prompt: original,
+      items: ITEMS,
+      withinGrace: true,
+    });
+    assert.equal(restored.managed, null);
+    assert.equal(restored.keepWaiting, false);
+  }
+});
+
+test("rapid Shift+click toggle-off keeps managed provenance against delayed draft echo", () => {
+  let latestPrompt = "";
+  const first = applyDraftSelection({
+    currentManaged: null,
+    currentPrompt: latestPrompt,
+    nextSelected: toggleSelectedItem([], ITEMS[0], ITEMS),
+    items: ITEMS,
+  });
+  assert.deepEqual(first.managed?.selected, [ITEMS[0]]);
+  assert.equal(first.nextPrompt, ITEMS[0]);
+
+  // Second rapid Shift+click toggles ITEMS[0] back off while latestPrompt is still "".
+  const second = applyDraftSelection({
+    currentManaged: first.managed,
+    currentPrompt: latestPrompt,
+    nextSelected: toggleSelectedItem(first.managed?.selected ?? [], ITEMS[0], ITEMS),
+    items: ITEMS,
+  });
+  assert.deepEqual(second.managed?.selected, []);
+  assert.equal(second.nextPrompt, "");
+
+  // Host now echoes the stale first write (ITEMS[0]) within the grace window.
+  latestPrompt = ITEMS[0];
+  const afterStaleEcho = reconcileDraftOnPrompt({
+    managed: second.managed,
+    prompt: latestPrompt,
     items: ITEMS,
     withinGrace: true,
   });
-  assert.equal(typed.keepWaiting, false);
-  assert.equal(typed.optimistic, null);
+  assert.equal(afterStaleEcho.keepWaiting, true);
+  assert.deepEqual(afterStaleEcho.managed?.selected, []);
 
-  const expired = reconcileOptimisticOnPrompt({
-    optimistic: [],
-    trimmedPrompt: ITEMS[0],
+  // User Shift+clicks ITEMS[1] before "" echo arrives; must select only ITEMS[1].
+  const third = applyDraftSelection({
+    currentManaged: afterStaleEcho.managed,
+    currentPrompt: latestPrompt,
+    nextSelected: toggleSelectedItem(afterStaleEcho.managed?.selected ?? [], ITEMS[1], ITEMS),
     items: ITEMS,
-    withinGrace: false,
   });
-  assert.equal(expired.keepWaiting, false);
-  assert.equal(expired.optimistic, null);
+  assert.deepEqual(third.managed?.selected, [ITEMS[1]]);
+  assert.equal(third.nextPrompt, ITEMS[1]);
+
+  // Once the host echoes ITEMS[1], managed state settles (`pending: false`) while preserving provenance.
+  const settled = reconcileDraftOnPrompt({
+    managed: third.managed,
+    prompt: ITEMS[1],
+    items: ITEMS,
+    withinGrace: true,
+  });
+  assert.equal(settled.keepWaiting, false);
+  assert.equal(settled.managed?.pending, false);
+  assert.deepEqual(settled.managed?.selected, [ITEMS[1]]);
+});
+
+test("rapid clicks below custom draft keep verbatim prefix across stale echoes and toggle-off", () => {
+  const draft = "请先不要 push\r\n";
+  let latestPrompt = draft;
+
+  const first = applyDraftSelection({
+    currentManaged: null,
+    currentPrompt: latestPrompt,
+    nextSelected: [ITEMS[0]],
+    items: ITEMS,
+  });
+  assert.equal(first.nextPrompt, `${draft}${ITEMS[0]}`);
+
+  const second = applyDraftSelection({
+    currentManaged: first.managed,
+    currentPrompt: latestPrompt,
+    nextSelected: [ITEMS[1]],
+    items: ITEMS,
+  });
+  assert.equal(second.nextPrompt, `${draft}${ITEMS[1]}`);
+
+  // Stale echo of first write keeps waiting within grace.
+  latestPrompt = `${draft}${ITEMS[0]}`;
+  const stale = reconcileDraftOnPrompt({
+    managed: second.managed,
+    prompt: latestPrompt,
+    items: ITEMS,
+    withinGrace: true,
+  });
+  assert.equal(stale.keepWaiting, true);
+  assert.deepEqual(stale.managed?.selected, [ITEMS[1]]);
+
+  // Toggle ITEMS[1] off restores verbatim draft.
+  const cleared = applyDraftSelection({
+    currentManaged: stale.managed,
+    currentPrompt: latestPrompt,
+    nextSelected: toggleSelectedItem(stale.managed?.selected ?? [], ITEMS[1], ITEMS),
+    items: ITEMS,
+  });
+  assert.equal(cleared.nextPrompt, draft);
+
+  const settled = reconcileDraftOnPrompt({
+    managed: cleared.managed,
+    prompt: draft,
+    items: ITEMS,
+    withinGrace: true,
+  });
+  assert.equal(settled.keepWaiting, false);
+  assert.equal(settled.managed, null);
+});
+
+test("manual editing or grace divergence immediately drops plugin provenance", () => {
+  const first = applyDraftSelection({
+    currentManaged: null,
+    currentPrompt: "先别推送",
+    nextSelected: [ITEMS[0]],
+    items: ITEMS,
+  });
+  const settled = reconcileDraftOnPrompt({
+    managed: first.managed,
+    prompt: `先别推送\n${ITEMS[0]}`,
+    items: ITEMS,
+    withinGrace: true,
+  });
+
+  // User types extra text below appended candidate -> provenance drops so full text becomes new baseDraft.
+  const typedBelow = `先别推送\n${ITEMS[0]}\n另外检查日志`;
+  const afterEdit = reconcileDraftOnPrompt({
+    managed: settled.managed,
+    prompt: typedBelow,
+    items: ITEMS,
+    withinGrace: true,
+  });
+  assert.equal(afterEdit.keepWaiting, false);
+  assert.equal(afterEdit.managed, null);
+
+  // Grace timer expiry keeps settled state only if prompt matches expected.
+  assert.equal(
+    settleDraftAfterGrace({
+      managed: first.managed,
+      currentPrompt: "diverged draft",
+      items: ITEMS,
+    }),
+    null,
+  );
+  const kept = settleDraftAfterGrace({
+    managed: first.managed,
+    currentPrompt: `先别推送\n${ITEMS[0]}`,
+    items: ITEMS,
+  });
+  assert.equal(kept?.pending, false);
+  assert.deepEqual(kept?.selected, [ITEMS[0]]);
 });

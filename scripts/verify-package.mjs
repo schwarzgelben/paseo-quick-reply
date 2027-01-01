@@ -1,9 +1,69 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
+import ts from "typescript";
 
 const root = process.cwd();
+const nodeBuiltins = new Set([
+  ...builtinModules,
+  ...builtinModules.map((mod) => (mod.startsWith("node:") ? mod : `node:${mod}`)),
+]);
+
+function walkSourceFiles(dir, relPrefix) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = path.join(relPrefix, entry.name);
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkSourceFiles(full, rel));
+    } else if (entry.isFile() && /\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name)) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+function collectModuleSpecifiers(fileName, sourceText) {
+  const sf = ts.createSourceFile(
+    fileName,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    fileName.endsWith(".tsx") || fileName.endsWith(".jsx")
+      ? ts.ScriptKind.TSX
+      : ts.ScriptKind.TS,
+  );
+  const specifiers = [];
+  const visit = (node) => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteralLike(node.moduleSpecifier)
+    ) {
+      specifiers.push(node.moduleSpecifier.text);
+    } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const firstArg = node.arguments[0];
+      if (ts.isStringLiteralLike(firstArg)) {
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+          specifiers.push(firstArg.text);
+        } else if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
+          specifiers.push(firstArg.text);
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteralLike(node.moduleReference.expression)
+    ) {
+      specifiers.push(node.moduleReference.expression.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return specifiers;
+}
 
 // 1. Validate paseo-plugin.json assets and translations.
 const manifest = JSON.parse(readFileSync(path.join(root, "paseo-plugin.json"), "utf8"));
@@ -32,15 +92,12 @@ for (const name of readdirSync(root)) {
   );
 }
 
-// 3. Static cross-platform audit on client & shared code (no HTML tags, DOM globals, or node: imports).
+// 3. Static cross-platform audit on client & recursively enumerated shared code.
 const clientFiles = [
   "index.client.tsx",
-  ...readdirSync(path.join(root, "shared"))
-    .filter((file) => /\.(?:ts|tsx)$/.test(file))
-    .map((file) => path.join("shared", file)),
+  ...walkSourceFiles(path.join(root, "shared"), "shared"),
 ];
 const forbiddenClientPatterns = [
-  { name: "node: import", re: /from\s+["']node:/ },
   { name: "HTML element", re: /<(?:div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|ul|ol|li|h[1-6]|table|pre|code)[ />]/ },
   { name: "className prop", re: /\bclassName=/ },
   { name: "onClick prop", re: /\bonClick=/ },
@@ -48,6 +105,14 @@ const forbiddenClientPatterns = [
 ];
 for (const rel of clientFiles) {
   const src = readFileSync(path.join(root, rel), "utf8");
+  for (const spec of collectModuleSpecifiers(rel, src)) {
+    const isNodeBuiltin = spec.startsWith("node:") || nodeBuiltins.has(spec);
+    assert.equal(
+      isNodeBuiltin,
+      false,
+      `${rel} imports Node built-in module "${spec}" (breaks mobile/web client bundle)`,
+    );
+  }
   for (const rule of forbiddenClientPatterns) {
     assert.equal(
       rule.re.test(src),
@@ -72,11 +137,7 @@ const requiredTarballFiles = [
   "OVERVIEW.zh-CN.md",
   "index.client.tsx",
   "index.server.ts",
-  "shared/contracts.ts",
-  "shared/extract.ts",
-  "shared/genui.ts",
-  "shared/selection.ts",
-  "shared/client-logic.ts",
+  ...walkSourceFiles(path.join(root, "shared"), "shared").map((p) => p.replaceAll("\\", "/")),
   ...declaredAssets.filter((asset) => !/^https?:\/\//i.test(asset)),
 ];
 for (const req of requiredTarballFiles) {

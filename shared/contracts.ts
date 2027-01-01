@@ -2,6 +2,8 @@ import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin"
 import { z } from "zod";
 import { MAX_SUGGESTIONS, MAX_SUGGESTION_LEN } from "./extract.ts";
 
+export const MAX_TURN_KEY_LEN = 256;
+
 export const quickReplySettings = defineSettings({
   id: "preferences",
   scope: "host",
@@ -18,7 +20,7 @@ export type QuickReplyPreferences = z.infer<typeof quickReplySettings.schema>;
 
 export const SuggestionsStateSchema = z.object({
   agentId: z.string().min(1),
-  turnKey: z.string(),
+  turnKey: z.string().max(MAX_TURN_KEY_LEN),
   items: z.array(z.string().min(1).max(MAX_SUGGESTION_LEN)).max(MAX_SUGGESTIONS),
   attached: z.boolean().default(false),
   enabled: z.boolean().default(true),
@@ -41,7 +43,7 @@ export const suggestionsDismissRpc = defineRpc({
   permissions: ["workspace.read"],
   input: z.object({
     agentId: z.string().min(1).max(256),
-    turnKey: z.string().max(256),
+    turnKey: z.string().min(1).max(MAX_TURN_KEY_LEN),
   }),
   output: z.boolean(),
 });
