@@ -108,7 +108,6 @@ const messages = defineTranslations({
 
 interface WebPressableState extends PressableStateCallbackType {
   hovered?: boolean;
-  focused?: boolean;
 }
 
 function isHovered(state: PressableStateCallbackType): boolean {
@@ -343,22 +342,6 @@ function QuickReplyFooter({
 
   useEffect(() => () => clearReconcileTimer(), [clearReconcileTimer]);
 
-  useEffect(() => {
-    clearReconcileTimer();
-    setState({
-      agentId,
-      turnKey: "",
-      items: [],
-      attached: false,
-      enabled: true,
-      showStatusDot: true,
-    });
-    prevTurnKeyRef.current = "";
-    updateManagedDraft(null);
-    prevPromptRef.current = "";
-    latestPromptRef.current = "";
-  }, [agentId, clearReconcileTimer, updateManagedDraft]);
-
   const subscription = useSubscription(suggestionsWatchSub, { agentId }, (event) => {
     if (event.agentId !== agentId) return;
     onSyncEnabled(event.enabled);
@@ -385,9 +368,8 @@ function QuickReplyFooter({
     );
   }, [clearReconcileTimer, subscriptionActive, updateManagedDraft]);
 
-  const stateMatchesAgent = subscriptionActive && state.agentId === agentId;
-  const activeItems = stateMatchesAgent ? state.items : [];
-  const activeTurnKey = stateMatchesAgent ? state.turnKey : "";
+  const activeItems = subscriptionActive ? state.items : [];
+  const activeTurnKey = subscriptionActive ? state.turnKey : "";
   latestItemsRef.current = activeItems;
 
   const composer = composers[0];
@@ -424,6 +406,9 @@ function QuickReplyFooter({
       withinGrace: remaining > 0,
     });
     if (result.keepWaiting) {
+      if (result.managed !== managedDraftRef.current) {
+        updateManagedDraft(result.managed);
+      }
       scheduleReconcile(remaining + 20);
       return;
     }
@@ -433,7 +418,7 @@ function QuickReplyFooter({
   }, [activeItems, clearReconcileTimer, rawPrompt, scheduleReconcile, updateManagedDraft]);
 
   const effectiveDraft = resolveEffectiveDraft(
-    stateMatchesAgent ? managedDraft : null,
+    subscriptionActive ? managedDraft : null,
     rawPrompt,
     activeItems,
   );
@@ -444,7 +429,7 @@ function QuickReplyFooter({
 
   const hasCustomDraft = effectiveDraft.baseDraft.length > 0;
   const canTabCycle = Boolean(
-    stateMatchesAgent &&
+    subscriptionActive &&
       composer &&
       activeItems.length > 0 &&
       !hasCustomDraft &&
@@ -459,7 +444,7 @@ function QuickReplyFooter({
 
   const applySelection = useCallback(
     (nextSelected: string[]) => {
-      if (!composer || !stateMatchesAgent || activeItems.length === 0) return;
+      if (!composer || !subscriptionActive || activeItems.length === 0) return;
       const result = applyDraftSelection({
         currentManaged: managedDraftRef.current,
         currentPrompt: composer.prompt,
@@ -484,14 +469,14 @@ function QuickReplyFooter({
       clearReconcileTimer,
       composer,
       scheduleReconcile,
-      stateMatchesAgent,
+      subscriptionActive,
       updateManagedDraft,
     ],
   );
 
   const toggleCandidate = useCallback(
     (text: string) => {
-      if (!composer || !stateMatchesAgent) return;
+      if (!composer || !subscriptionActive) return;
       const effective = resolveEffectiveDraft(
         managedDraftRef.current,
         composer.prompt,
@@ -499,19 +484,19 @@ function QuickReplyFooter({
       );
       applySelection(toggleSelectedItem(effective.selected, text, activeItems));
     },
-    [activeItems, applySelection, composer, stateMatchesAgent],
+    [activeItems, applySelection, composer, subscriptionActive],
   );
 
   const handleChipPress = useCallback(
     (text: string, event: GestureResponderEvent) => {
-      if (!composer || !stateMatchesAgent) return;
+      if (!composer || !subscriptionActive) return;
       if (isShiftPressEvent(event, shiftHeldRef.current)) {
         toggleCandidate(text);
         return;
       }
       applySelection([text]);
     },
-    [applySelection, composer, stateMatchesAgent, toggleCandidate],
+    [applySelection, composer, subscriptionActive, toggleCandidate],
   );
 
   const suggestionsScope = useActionScope(SCOPE_SUGGESTIONS, {
@@ -521,7 +506,7 @@ function QuickReplyFooter({
   useActionHandler(
     ACTION_CYCLE_REPLY,
     () => {
-      if (!composer || !stateMatchesAgent || activeItems.length === 0) {
+      if (!composer || !subscriptionActive || activeItems.length === 0) {
         return { handled: false };
       }
       if (layout.platform === "web" && shouldDeclineTabOnWeb()) {
@@ -543,9 +528,7 @@ function QuickReplyFooter({
       }
 
       const targetIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % activeItems.length;
-      const target = activeItems[targetIdx];
-      if (!target) return { handled: false };
-      applySelection([target]);
+      applySelection([activeItems[targetIdx]!]);
     },
     { scope: suggestionsScope, enabled: canTabCycle },
   );
@@ -562,10 +545,10 @@ function QuickReplyFooter({
 
   const isRunning = agent?.status === "running";
   const showStatusDot = shouldShowStatusDot({
-    enabled: stateMatchesAgent ? state.enabled : false,
-    attached: stateMatchesAgent ? state.attached : false,
+    enabled: subscriptionActive && state.enabled,
+    attached: subscriptionActive && state.attached,
     running: isRunning,
-    showStatusDot: stateMatchesAgent ? (state.showStatusDot ?? true) : false,
+    showStatusDot: subscriptionActive && state.showStatusDot,
   });
   const hasItems = activeItems.length > 0;
 

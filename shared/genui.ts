@@ -4,7 +4,7 @@ export const GENUI_PROMPT_MARKER = "[paseo-plugin-genui]";
 export const GENUI_PLUGIN_ID = "genui";
 export const GENUI_RENDER_TOOL = "render_ui";
 export const GENUI_BLOCK_KIND = "genui-block";
-export const GENUI_REPAIR_MARKER = "[genui]";
+const GENUI_REPAIR_MARKER = "[genui]";
 
 const SUBMITTING_INTERACTIVE_CALLS = new Set([
   "Form",
@@ -19,12 +19,12 @@ const SUBMITTING_INTERACTIVE_CALLS = new Set([
 const NON_SUBMITTING_BUTTON_ACTIONS = new Set(["Copy", "OpenUrl", "Set"]);
 const SUBMITTING_BUTTON_ACTIONS = new Set(["Send", "Queue"]);
 
-export interface GenUiOpenRequestLike {
+interface GenUiOpenRequestLike {
   tools?: readonly { name?: unknown }[];
   appendSystemPrompt?: readonly string[];
 }
 
-export interface GenUiTimelineEntryLike {
+interface GenUiTimelineEntryLike {
   seqEnd?: number;
   turnId?: string | null;
   item: {
@@ -104,7 +104,7 @@ export function extractUiSpecsFromMarkdown(markdown: string): string[] {
   return specs;
 }
 
-export function extractPluginGenUiSpec(item: GenUiTimelineEntryLike["item"]): string | null {
+function extractPluginGenUiSpec(item: GenUiTimelineEntryLike["item"]): string | null {
   if (item.type !== "plugin" || item.kind !== GENUI_BLOCK_KIND) return null;
   if (item.pluginId !== GENUI_PLUGIN_ID) return null;
   if (!item.data || typeof item.data !== "object") return null;
@@ -319,6 +319,28 @@ function stripStringsAndComments(source: string): string {
   const templateBraceDepths: number[] = [];
   let i = 0;
 
+  const scanTemplateChunk = () => {
+    out.push(" ");
+    i += 1;
+    while (i < source.length) {
+      if (source[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (source[i] === "$" && source[i + 1] === "{") {
+        out.push(" ");
+        templateBraceDepths.push(0);
+        i += 2;
+        break;
+      }
+      if (source[i] === "`") {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+  };
+
   while (i < source.length) {
     const ch = source[i]!;
     const next = source[i + 1];
@@ -357,25 +379,7 @@ function stripStringsAndComments(source: string): string {
     }
 
     if (ch === "`") {
-      out.push(" ");
-      i += 1;
-      while (i < source.length) {
-        if (source[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (source[i] === "$" && source[i + 1] === "{") {
-          out.push(" ");
-          templateBraceDepths.push(0);
-          i += 2;
-          break;
-        }
-        if (source[i] === "`") {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
+      scanTemplateChunk();
       continue;
     }
 
@@ -390,25 +394,7 @@ function stripStringsAndComments(source: string): string {
         const depth = templateBraceDepths[templateBraceDepths.length - 1]!;
         if (depth === 0) {
           templateBraceDepths.pop();
-          out.push(" ");
-          i += 1;
-          while (i < source.length) {
-            if (source[i] === "\\") {
-              i += 2;
-              continue;
-            }
-            if (source[i] === "$" && source[i + 1] === "{") {
-              out.push(" ");
-              templateBraceDepths.push(0);
-              i += 2;
-              break;
-            }
-            if (source[i] === "`") {
-              i += 1;
-              break;
-            }
-            i += 1;
-          }
+          scanTemplateChunk();
           continue;
         }
         templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
@@ -611,10 +597,25 @@ function collectTopLevelStringListBindings(spec: string): Map<string, string[]> 
         if (source[rhsIdx] === "[") {
           const parsed = parseStringArrayLiteral(source, rhsIdx);
           const afterArr = skipHorizontalWsAndComments(source, parsed.end);
-          const isStaticStmtEnd =
+          let isStaticStmtEnd =
             afterArr >= source.length ||
             source[afterArr] === "\n" ||
             source[afterArr] === ";";
+          // A newline after `[...]` does not end the binding if the next token continues the expression.
+          if (isStaticStmtEnd && source[afterArr] === "\n") {
+            const nextTokenIdx = skipWsAndComments(source, afterArr);
+            const nextChar = source[nextTokenIdx];
+            if (
+              nextChar !== undefined &&
+              (".?[(+-*/%=!<>&|^:,~".includes(nextChar) ||
+                ((source.startsWith("in", nextTokenIdx) &&
+                  !isIdentPart(source[nextTokenIdx + 2] ?? "")) ||
+                  (source.startsWith("instanceof", nextTokenIdx) &&
+                    !isIdentPart(source[nextTokenIdx + 10] ?? ""))))
+            ) {
+              isStaticStmtEnd = false;
+            }
+          }
           if (parsed.closed && isStaticStmtEnd && parsed.items.length > 0) {
             bindings.set(name, parsed.items);
             i = afterArr;
@@ -662,24 +663,18 @@ export function extractGenUiFollowUps(specs: readonly string[]): string[] {
     const bindings = collectTopLevelStringListBindings(spec);
 
     let i = 0;
+    let prevSigChar = "";
     while (i < spec.length) {
+      i = skipWsAndComments(spec, i);
+      if (i >= spec.length) break;
       const ch = spec[i]!;
       if (ch === '"' || ch === "'" || ch === "`") {
         i = readStringLiteral(spec, i).end;
-        continue;
-      }
-      if (ch === "/" && spec[i + 1] === "/") {
-        i += 2;
-        while (i < spec.length && spec[i] !== "\n") i += 1;
-        continue;
-      }
-      if (ch === "/" && spec[i + 1] === "*") {
-        i += 2;
-        while (i < spec.length && !(spec[i] === "*" && spec[i + 1] === "/")) i += 1;
-        i = Math.min(i + 2, spec.length);
+        prevSigChar = '"';
         continue;
       }
       if (!isIdentStart(ch)) {
+        prevSigChar = ch;
         i += 1;
         continue;
       }
@@ -688,11 +683,9 @@ export function extractGenUiFollowUps(specs: readonly string[]): string[] {
       i += 1;
       while (i < spec.length && isIdentPart(spec[i]!)) i += 1;
       const ident = spec.slice(start, i);
-      if (ident !== "FollowUps") continue;
-
-      let prev = start - 1;
-      while (prev >= 0 && /\s/.test(spec[prev]!)) prev -= 1;
-      if (prev >= 0 && spec[prev] === ".") continue;
+      const isMemberCall = prevSigChar === ".";
+      prevSigChar = "a";
+      if (ident !== "FollowUps" || isMemberCall) continue;
 
       const openParen = skipWsAndComments(spec, i);
       if (spec[openParen] !== "(") continue;
@@ -711,9 +704,11 @@ export function extractGenUiFollowUps(specs: readonly string[]): string[] {
         const afterArr = skipWsAndComments(spec, parsed.end);
         if (parsed.closed && (spec[afterArr] === "," || spec[afterArr] === ")")) {
           raw.push(...parsed.items);
+          prevSigChar = "]";
           i = afterArr;
           continue;
         }
+        prevSigChar = "]";
         i = parsed.end;
         continue;
       }
@@ -726,11 +721,13 @@ export function extractGenUiFollowUps(specs: readonly string[]): string[] {
         if (spec[afterRef] === "," || spec[afterRef] === ")") {
           const bound = bindings.get(refName);
           if (bound) raw.push(...bound);
+          prevSigChar = "a";
           i = afterRef;
           continue;
         }
       }
 
+      prevSigChar = "(";
       i = openParen + 1;
     }
   }

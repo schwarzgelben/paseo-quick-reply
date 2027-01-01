@@ -18,8 +18,180 @@ export function buildSystemInstruction(options?: { genUiActive?: boolean }): str
 const SECRET_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[A-Za-z0-9-]{16,})\b)/i;
 
-const DANGEROUS_RM_RE =
-  /\brm(?=\s)(?:[^\n]*\s)(?:-[A-Za-z]*r[A-Za-z]*|--recursive)(?=\s|$)/i;
+const RECURSIVE_RM_FLAG_RE = /^(?:-[A-Za-z]*r[A-Za-z]*|--recursive)$/i;
+const PROSE_TOKEN_BOUNDARY_CHARS = new Set([
+  "`",
+  "：",
+  "，",
+  "。",
+  "、",
+  "；",
+  "！",
+  "？",
+  "（",
+  "）",
+  "【",
+  "】",
+  "「",
+  "」",
+  "『",
+  "』",
+  "“",
+  "”",
+]);
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  return ch !== undefined && ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z"));
+}
+
+/**
+ * Returns true when `'` at `idx` is an English intra-word apostrophe (e.g. `Let's`, `don't`)
+ * rather than a paired shell single-quote segment (e.g. `r'm'`, `'-rf'`).
+ */
+function isIntraWordApostrophe(text: string, idx: number): boolean {
+  if (!isAsciiLetter(text[idx - 1]) || !isAsciiLetter(text[idx + 1])) {
+    return false;
+  }
+  for (let k = idx + 1; k < text.length; k += 1) {
+    const c = text[k]!;
+    if (c === "'") return false;
+    if (/[\s;|&()<>]/.test(c) || PROSE_TOKEN_BOUNDARY_CHARS.has(c)) break;
+  }
+  return true;
+}
+
+/**
+ * Detects recursive `rm` invocations within a single shell command segment, handling quoted
+ * option forms (`rm '-rf'`), fd/file redirections (`rm 2>&1 -rf`, `rm >-- -rf`, `rm -r>log`),
+ * nested quoted shell commands (`sh -c "rm -rf ..."`), English apostrophes (`Let's run rm -rf`),
+ * natural-language colon/punctuation boundaries (`请执行:rm -rf`), and CJK punctuation inside
+ * filenames (`rm ./目录，副本 -rf`), without cross-command false positives
+ * (`rm temp.log && grep -r pattern`).
+ */
+function hasDangerousRmCommand(text: string, depth = 0): boolean {
+  if (!text) return false;
+
+  const segments: string[][] = [];
+  const nestedQuoted: string[] = [];
+  let tokens: string[] = [];
+  let current = "";
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+  let quoteBuf = "";
+  let expectRedirectTarget = false;
+
+  const flushToken = () => {
+    if (!hasToken) return;
+    if (expectRedirectTarget) {
+      expectRedirectTarget = false;
+    } else {
+      tokens.push(current);
+    }
+    current = "";
+    hasToken = false;
+  };
+  const flushSegment = () => {
+    flushToken();
+    expectRedirectTarget = false;
+    if (tokens.length > 0) {
+      segments.push(tokens);
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && next !== undefined) {
+        current += next;
+        quoteBuf += next;
+        hasToken = true;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        if (depth < 2 && /[\s;|&]/.test(quoteBuf)) {
+          nestedQuoted.push(quoteBuf);
+        }
+        quote = null;
+        quoteBuf = "";
+        continue;
+      }
+      current += ch;
+      quoteBuf += ch;
+      hasToken = true;
+      continue;
+    }
+
+    if (ch === "'" && isIntraWordApostrophe(text, i)) {
+      current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      quoteBuf = "";
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && next !== undefined) {
+      current += next;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (
+      /\s/.test(ch) ||
+      PROSE_TOKEN_BOUNDARY_CHARS.has(ch) ||
+      (ch === ":" && next !== "/" && next !== "\\")
+    ) {
+      flushToken();
+      continue;
+    }
+    // Bash combined redirection (`&>`, `&>>`) stays in the same command segment.
+    if (ch === "&" && next === ">") {
+      flushToken();
+      expectRedirectTarget = true;
+      i += text[i + 2] === ">" ? 2 : 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "(" || ch === ")") {
+      flushSegment();
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      flushToken();
+      expectRedirectTarget = true;
+      // Consume second char of fd (`2>&1`, `<&0`) or append/heredoc (`>>`, `<<`) redirections.
+      if (next === "&" || next === ch) i += 1;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  flushSegment();
+
+  for (const segment of segments) {
+    for (let i = 0; i < segment.length; i += 1) {
+      const cmd = segment[i]!;
+      const base = cmd.includes("/") ? cmd.slice(cmd.lastIndexOf("/") + 1) : cmd;
+      if (base.toLowerCase() !== "rm") continue;
+      for (let j = i + 1; j < segment.length; j += 1) {
+        const arg = segment[j]!;
+        if (arg === "--") break;
+        if (RECURSIVE_RM_FLAG_RE.test(arg)) return true;
+      }
+    }
+  }
+
+  for (const nested of nestedQuoted) {
+    if (hasDangerousRmCommand(nested, depth + 1)) return true;
+  }
+
+  return false;
+}
 
 const DANGEROUS_SHELL_RE =
   /(?:\bmkfs(?:\.[a-z0-9]+)?\b|\bdd\s+if=|\bcurl\b[^|\n]*\|\s*(?:ba)?sh\b|\bwget\b[^|\n]*\|\s*(?:ba)?sh\b|:\(\)\s*\{)/i;
@@ -32,16 +204,17 @@ function stripListPrefix(line: string): string {
     .trim();
 }
 
+const OUTER_QUOTE_PAIRS: readonly [string, string][] = [
+  ['"', '"'],
+  ["'", "'"],
+  ["`", "`"],
+  ["「", "」"],
+  ["『", "』"],
+  ["“", "”"],
+];
+
 function stripOuterQuotes(line: string): string {
-  const pairs: readonly [string, string][] = [
-    ['"', '"'],
-    ["'", "'"],
-    ["`", "`"],
-    ["「", "」"],
-    ["『", "』"],
-    ["“", "”"],
-  ];
-  for (const [open, close] of pairs) {
+  for (const [open, close] of OUTER_QUOTE_PAIRS) {
     if (line.length >= 2 && line.startsWith(open) && line.endsWith(close)) {
       return line.slice(open.length, line.length - close.length).trim();
     }
@@ -53,7 +226,7 @@ function sanitizeCandidate(raw: string): string | null {
   const cleaned = stripOuterQuotes(stripListPrefix(raw)).replace(/\s+/g, " ").trim();
   if (!cleaned || cleaned.length > MAX_SUGGESTION_LEN) return null;
   if (CONTROL_RE.test(cleaned)) return null;
-  if (SECRET_RE.test(cleaned) || DANGEROUS_RM_RE.test(cleaned) || DANGEROUS_SHELL_RE.test(cleaned)) {
+  if (SECRET_RE.test(cleaned) || hasDangerousRmCommand(cleaned) || DANGEROUS_SHELL_RE.test(cleaned)) {
     return null;
   }
   return cleaned;

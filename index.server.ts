@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginServerContext,
+  PluginSettingsState,
+} from "@getpaseo/plugin/server";
 import { buildSystemInstruction, extractReplies, PROMPT_TAG } from "./shared/extract.ts";
 import {
   collectUiSpecsFromSlice,
@@ -20,15 +24,40 @@ import {
 
 const TAIL_PAGE_LIMIT = 30;
 const ATTACHED_LOOKBACK_PAGE_LIMIT = 40;
+const MAX_CURRENT_TURN_LOOKBACK_PAGES = 5;
 const MAX_ATTACHED_LOOKBACK_PAGES = 2;
+
+const DEFAULT_PREFS: QuickReplyPreferences = {
+  enabled: true,
+  showStatusDot: true,
+  genUiAutoYield: true,
+  genUiFollowUpsFallback: true,
+};
 
 interface ResolveTurnOptions {
   genUiAutoYield: boolean;
   genUiFollowUpsFallback: boolean;
+  turnBoundaryIncomplete?: boolean;
 }
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type PushFn = (event: SuggestionsState) => void | Promise<void>;
+
+interface SubscriberEntry {
+  paseo: PaseoApi;
+  deliveredState: boolean;
+  deliveredItems: boolean;
+  latestVerifySeq: number;
+  inFlightPush: Promise<void> | null;
+}
+
+type AccessCheckResult =
+  | { ok: true; agent: AgentSnapshotLike }
+  | { ok: false; kind: "denied" | "error" };
+
+type TimelineRefreshOutcome =
+  | { status: "completed" | "stale" | "excluded" }
+  | { status: "failed"; token: number };
 
 interface StoredSuggestions {
   turnKey: string;
@@ -139,7 +168,10 @@ function resolveTurnSuggestions(
   const latestItems = latestAssistant ? extractReplies(latestAssistant.text) : [];
   const latestUiSpecs = collectUiSpecsFromSlice(latestSlice);
 
-  if (options.genUiAutoYield && hasInteractiveGenUi(latestUiSpecs)) {
+  if (
+    options.genUiAutoYield &&
+    (options.turnBoundaryIncomplete || hasInteractiveGenUi(latestUiSpecs))
+  ) {
     return {
       turnKey: latestAssistant?.turnKey ?? "",
       items: [],
@@ -226,28 +258,34 @@ function resolveTurnSuggestions(
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(quickReplySettings);
-  let prefs: QuickReplyPreferences = {
-    enabled: true,
-    showStatusDot: true,
-    genUiAutoYield: true,
-    genUiFollowUpsFallback: true,
-  };
+  let prefs: QuickReplyPreferences = { ...DEFAULT_PREFS };
   let prefsLoaded = false;
   let receivedSubscribeUpdate = false;
-  let appliedRevision = -1;
+  let disposed = false;
   let globalEpoch = 0;
   let nextRefreshToken = 0;
+  let nextBroadcastSeq = 0;
+  let nextVerifySeq = 0;
+
+  let resolvePrefsReady!: () => void;
+  const prefsReady = new Promise<void>((resolve) => {
+    resolvePrefsReady = resolve;
+  });
+
+  const markPrefsReady = () => {
+    if (prefsLoaded) return;
+    prefsLoaded = true;
+    resolvePrefsReady();
+  };
 
   const store = new Map<string, StoredSuggestions>();
   const attachedAgents = new Set<string>();
   const excludedAgents = new Set<string>();
   const dismissedKeys = new Map<string, string>();
   const refreshTokens = new Map<string, number>();
+  const broadcastVersions = new Map<string, number>();
   const inFlightRefreshes = new Map<string, { token: number; epoch: number }>();
-  const subscribers = new Map<string, Map<PushFn, PaseoApi>>();
-
-  const getSubscriberPaseo = (agentId: string): PaseoApi | undefined =>
-    subscribers.get(agentId)?.values().next().value;
+  const subscribers = new Map<string, Map<PushFn, SubscriberEntry>>();
 
   const invalidateAgent = (agentId: string): number => {
     const token = ++nextRefreshToken;
@@ -255,7 +293,25 @@ export default function contribute(server: PluginServerContext) {
     return token;
   };
 
+  const nextBroadcastVersion = (agentId: string): number => {
+    const next = ++nextBroadcastSeq;
+    broadcastVersions.set(agentId, next);
+    return next;
+  };
+
+  const pruneSubscriber = (agentId: string, push: PushFn, expectedPaseo?: PaseoApi) => {
+    const current = subscribers.get(agentId);
+    if (!current || !current.has(push)) return;
+    if (expectedPaseo && current.get(push)?.paseo !== expectedPaseo) return;
+    current.delete(push);
+    if (current.size === 0) {
+      subscribers.delete(agentId);
+      broadcastVersions.delete(agentId);
+    }
+  };
+
   const isTokenCurrent = (agentId: string, token: number, epoch: number): boolean =>
+    !disposed &&
     prefs.enabled &&
     epoch === globalEpoch &&
     refreshTokens.get(agentId) === token &&
@@ -269,41 +325,191 @@ export default function contribute(server: PluginServerContext) {
     return false;
   };
 
+  const buildSanitizedPayload = (agentId: string): SuggestionsState => ({
+    agentId,
+    turnKey: "",
+    items: [],
+    attached: false,
+    enabled: prefs.enabled,
+    showStatusDot: prefs.showStatusDot,
+  });
+
   const buildPayload = (agentId: string): SuggestionsState => {
-    const current = prefs.enabled
+    const active = prefs.enabled && !excludedAgents.has(agentId);
+    const current = active
       ? (store.get(agentId) ?? { turnKey: "", items: [] })
       : { turnKey: "", items: [] };
     return {
       agentId,
       turnKey: current.turnKey,
       items: current.items,
-      attached: prefs.enabled && attachedAgents.has(agentId) && !excludedAgents.has(agentId),
+      attached: active && attachedAgents.has(agentId),
       enabled: prefs.enabled,
       showStatusDot: prefs.showStatusDot,
     };
   };
 
-  const broadcast = (agentId: string) => {
-    const subs = subscribers.get(agentId);
-    if (!subs || subs.size === 0) return;
-    const payload = buildPayload(agentId);
-    for (const push of subs.keys()) {
-      void Promise.resolve(push(payload)).catch(() => {});
+  const verifyAgentAccess = async (
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<AccessCheckResult> => {
+    try {
+      const snapshot = await paseo.agents.ref(agentId).refresh();
+      const agent = (snapshot?.agent as AgentSnapshotLike | undefined) ?? null;
+      if (!agent) return { ok: false, kind: "denied" };
+      return { ok: true, agent };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      const isDenied =
+        /\b(?:forbidden|unauthorized|denied|not found|not accessible|401|403|404)\b/i.test(msg);
+      return { ok: false, kind: isDenied ? "denied" : "error" };
     }
   };
 
-  const markAttached = (agentId: string) => {
-    if (excludedAgents.has(agentId) || attachedAgents.has(agentId)) return;
-    attachedAgents.add(agentId);
-    broadcast(agentId);
+  const enqueuePush = (
+    entry: SubscriberEntry,
+    push: PushFn,
+    payload: SuggestionsState,
+  ): Promise<void> => {
+    const track = (pending: Promise<void>): Promise<void> => {
+      const tracked = pending.catch(() => {});
+      entry.inFlightPush = tracked;
+      void tracked.finally(() => {
+        if (entry.inFlightPush === tracked) {
+          entry.inFlightPush = null;
+        }
+      });
+      return pending;
+    };
+
+    if (!entry.inFlightPush) {
+      try {
+        const res = push(payload);
+        return res && typeof res.then === "function" ? track(res) : Promise.resolve();
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+
+    return track(entry.inFlightPush.then(() => push(payload)));
   };
 
-  const setSuggestions = (agentId: string, next: StoredSuggestions | null) => {
+  const pushSanitized = (
+    agentId: string,
+    push: PushFn,
+    entry: SubscriberEntry,
+  ): Promise<void> => {
+    entry.deliveredState = false;
+    entry.deliveredItems = false;
+    return enqueuePush(entry, push, buildSanitizedPayload(agentId)).catch(() => {});
+  };
+
+  const revokeSubscriber = (
+    agentId: string,
+    push: PushFn,
+    entry: SubscriberEntry,
+  ): Promise<void> => {
+    const shouldClearClient = entry.deliveredState;
+    entry.deliveredState = false;
+    entry.deliveredItems = false;
+    pruneSubscriber(agentId, push, entry.paseo);
+    if (!shouldClearClient) return Promise.resolve();
+    return enqueuePush(entry, push, buildSanitizedPayload(agentId)).catch(() => {});
+  };
+
+  const broadcast = (
+    agentId: string,
+    options?: { verifyAccess?: boolean; sanitize?: boolean; clearingSuggestions?: boolean },
+  ): Promise<void> => {
+    const subs = subscribers.get(agentId);
+    if (!subs || subs.size === 0) {
+      broadcastVersions.delete(agentId);
+      return Promise.resolve();
+    }
+    const version = nextBroadcastVersion(agentId);
+    const payload = options?.sanitize ? buildSanitizedPayload(agentId) : buildPayload(agentId);
+
+    // Only strictly sanitized payloads may skip per-subscriber access re-verification.
+    const exposesAgentState =
+      payload.items.length > 0 || payload.turnKey.length > 0 || payload.attached;
+    if (!exposesAgentState && !options?.verifyAccess) {
+      for (const [push, entry] of subs.entries()) {
+        entry.deliveredState = false;
+        entry.deliveredItems = false;
+        void enqueuePush(entry, push, payload).catch(() => {});
+      }
+      return Promise.resolve();
+    }
+
+    // Re-verify live visibility and eligibility per subscriber; gate negative actions by
+    // latestVerifySeq so stale checks cannot prune a re-validated subscriber.
+    const observedEpoch = globalEpoch;
+    const observedToken = refreshTokens.get(agentId);
+    const entries = Array.from(subs.entries());
+    return Promise.all(
+      entries.map(async ([push, entry]) => {
+        const { paseo } = entry;
+        const verifySeq = ++nextVerifySeq;
+        entry.latestVerifySeq = verifySeq;
+        const result = await verifyAgentAccess(paseo, agentId);
+        const liveEntry = subscribers.get(agentId)?.get(push);
+        if (!liveEntry || liveEntry.paseo !== paseo) return;
+
+        if (
+          disposed ||
+          broadcastVersions.get(agentId) !== version ||
+          globalEpoch !== observedEpoch
+        ) {
+          return;
+        }
+
+        const isLatestVerification = liveEntry.latestVerifySeq === verifySeq;
+
+        if (!result.ok) {
+          if (result.kind === "denied") {
+            if (isLatestVerification) {
+              await revokeSubscriber(agentId, push, liveEntry);
+            }
+          } else if (options?.clearingSuggestions && liveEntry.deliveredItems) {
+            // Clear stale prior-turn chips on transient errors while keeping the subscription alive.
+            await pushSanitized(agentId, push, liveEntry);
+          }
+          return;
+        }
+
+        if (!isEligibleAgent(result.agent)) {
+          if (!isLatestVerification) return;
+          if (refreshTokens.get(agentId) === observedToken && !excludedAgents.has(agentId)) {
+            await markExcluded(agentId);
+          } else {
+            await pushSanitized(agentId, push, liveEntry);
+          }
+          return;
+        }
+
+        if (!prefs.enabled || excludedAgents.has(agentId)) return;
+        liveEntry.deliveredState = payload.items.length > 0 || payload.attached;
+        liveEntry.deliveredItems = payload.items.length > 0;
+        await enqueuePush(liveEntry, push, payload).catch(() => {});
+      }),
+    ).then(() => {});
+  };
+
+  const markAttached = (agentId: string): Promise<void> => {
+    if (excludedAgents.has(agentId) || attachedAgents.has(agentId)) return Promise.resolve();
+    attachedAgents.add(agentId);
+    return broadcast(agentId, { verifyAccess: true });
+  };
+
+  const setSuggestions = async (
+    agentId: string,
+    next: StoredSuggestions | null,
+  ): Promise<boolean> => {
     if (!next || next.items.length === 0) {
-      if (!store.has(agentId)) return;
+      if (!store.has(agentId)) return false;
       store.delete(agentId);
-      broadcast(agentId);
-      return;
+      await broadcast(agentId, { clearingSuggestions: true });
+      return true;
     }
     const prev = store.get(agentId);
     if (
@@ -312,34 +518,25 @@ export default function contribute(server: PluginServerContext) {
       prev.items.length === next.items.length &&
       prev.items.every((item, idx) => item === next.items[idx])
     ) {
-      return;
-    }
-    store.set(agentId, next);
-    broadcast(agentId);
-  };
-
-  const verifyAgentAccess = async (
-    paseo: PaseoApi,
-    agentId: string,
-  ): Promise<AgentSnapshotLike | null> => {
-    try {
-      const snapshot = await paseo.agents.ref(agentId).refresh();
-      return (snapshot?.agent as AgentSnapshotLike | undefined) ?? null;
-    } catch {
-      return null;
-    }
-  };
-
-  const ensureEligible = async (paseo: PaseoApi, agentId: string): Promise<boolean> => {
-    if (excludedAgents.has(agentId)) return false;
-    if (attachedAgents.has(agentId)) return true;
-    const agent = await verifyAgentAccess(paseo, agentId);
-    if (!agent) return false;
-    if (!isEligibleAgent(agent)) {
-      excludedAgents.add(agentId);
       return false;
     }
+    store.set(agentId, next);
+    await broadcast(agentId);
     return true;
+  };
+
+  const markExcluded = (agentId: string): Promise<void> => {
+    const wasExcluded = excludedAgents.has(agentId);
+    const hadStored = store.has(agentId);
+    const hadAttached = attachedAgents.has(agentId);
+    excludedAgents.add(agentId);
+    invalidateAgent(agentId);
+    inFlightRefreshes.delete(agentId);
+    store.delete(agentId);
+    if (!wasExcluded || hadStored || hadAttached) {
+      return broadcast(agentId, { sanitize: true });
+    }
+    return Promise.resolve();
   };
 
   const refreshFromTimeline = async (
@@ -349,20 +546,24 @@ export default function contribute(server: PluginServerContext) {
     options?: {
       skipEligibilityCheck?: boolean;
     },
-  ) => {
-    if (!prefs.enabled || excludedAgents.has(agentId)) {
-      setSuggestions(agentId, null);
-      return;
+  ): Promise<TimelineRefreshOutcome> => {
+    if (disposed || !prefs.enabled || excludedAgents.has(agentId)) {
+      await setSuggestions(agentId, null);
+      return { status: "stale" };
     }
     const token = invalidateAgent(agentId);
     const epoch = globalEpoch;
     inFlightRefreshes.set(agentId, { token, epoch });
 
     try {
-      if (!options?.skipEligibilityCheck) {
-        const eligible = await ensureEligible(paseo, agentId);
-        if (!eligible || !isTokenCurrent(agentId, token, epoch)) {
-          return;
+      if (!options?.skipEligibilityCheck && !attachedAgents.has(agentId)) {
+        const access = await verifyAgentAccess(paseo, agentId);
+        // Validate token/epoch before mutating excludedAgents or cached suggestions.
+        if (!isTokenCurrent(agentId, token, epoch)) return { status: "stale" };
+        if (!access.ok) return { status: "failed", token };
+        if (!isEligibleAgent(access.agent)) {
+          await markExcluded(agentId);
+          return { status: "excluded" };
         }
       }
 
@@ -370,67 +571,91 @@ export default function contribute(server: PluginServerContext) {
         direction: "tail",
         limit: TAIL_PAGE_LIMIT,
       });
-      if (!isTokenCurrent(agentId, token, epoch)) return;
-      if (page.error || !Array.isArray(page.entries)) return;
+      if (!isTokenCurrent(agentId, token, epoch)) return { status: "stale" };
+      if (page.error || !Array.isArray(page.entries)) return { status: "failed", token };
 
       let combinedEntries = [...(page.entries as readonly TimelineEntry[])];
       let hasOlder = Boolean(page.hasOlder);
       let cursor = page.startCursor ?? null;
-      let pagesWalked = 0;
+      let turnPagesWalked = 0;
+      let turnBoundaryIncomplete = false;
+      let olderPageRequestFailed = false;
 
-      // M8: If a long tool-call turn pushed the turn start (and earlier GenUI cards) past
-      // the tail window, walk back within the pagination budget before resolving suggestions.
-      while (
-        needsOlderEntriesForCurrentTurn(combinedEntries) &&
-        hasOlder &&
-        cursor != null &&
-        pagesWalked < MAX_ATTACHED_LOOKBACK_PAGES
-      ) {
+      // Walk older pages within a bounded budget to locate the current turn boundary and any
+      // earlier interactive GenUI cards. Explicit pagination errors allow subscriber fallback;
+      // budget exhaustion or cursor stalls yield conservatively without retrying.
+      while (needsOlderEntriesForCurrentTurn(combinedEntries) && hasOlder) {
+        if (cursor == null || turnPagesWalked >= MAX_CURRENT_TURN_LOOKBACK_PAGES) {
+          turnBoundaryIncomplete = true;
+          break;
+        }
         const older = await paseo.agents.ref(agentId).timeline.refetch({
           direction: "before",
           cursor,
           limit: ATTACHED_LOOKBACK_PAGE_LIMIT,
         });
-        if (!isTokenCurrent(agentId, token, epoch)) return;
-        if (older.error || !Array.isArray(older.entries) || older.entries.length === 0) break;
+        if (!isTokenCurrent(agentId, token, epoch)) return { status: "stale" };
+        if (older.error || !Array.isArray(older.entries)) {
+          olderPageRequestFailed = true;
+          turnBoundaryIncomplete = true;
+          break;
+        }
+        if (older.entries.length === 0) {
+          turnBoundaryIncomplete = true;
+          break;
+        }
         combinedEntries = [...(older.entries as readonly TimelineEntry[]), ...combinedEntries];
-        pagesWalked += 1;
+        turnPagesWalked += 1;
         hasOlder = Boolean(older.hasOlder);
         const nextCursor = older.startCursor ?? null;
-        if (nextCursor === cursor) break;
+        if (hasOlder && (nextCursor == null || nextCursor === cursor)) {
+          if (needsOlderEntriesForCurrentTurn(combinedEntries)) {
+            turnBoundaryIncomplete = true;
+          }
+          cursor = null;
+          break;
+        }
         cursor = nextCursor;
       }
 
       const resolved = resolveTurnSuggestions(combinedEntries, turnId, {
         genUiAutoYield: prefs.genUiAutoYield,
         genUiFollowUpsFallback: prefs.genUiFollowUpsFallback,
+        turnBoundaryIncomplete,
       });
-      let foundAttached = resolved.attachedSignal || hasAttachedSignalInEntries(combinedEntries);
-      if (foundAttached) {
-        markAttached(agentId);
+      if (!isTokenCurrent(agentId, token, epoch)) return { status: "stale" };
+      const foundAttached = resolved.attachedSignal || hasAttachedSignalInEntries(combinedEntries);
+      const newlyAttached = foundAttached && !attachedAgents.has(agentId);
+      if (newlyAttached) {
+        attachedAgents.add(agentId);
       }
-      if (resolved.items.length === 0) {
-        setSuggestions(agentId, null);
-      } else if (dismissedKeys.get(agentId) === resolved.turnKey) {
-        setSuggestions(agentId, null);
-      } else {
-        setSuggestions(agentId, { turnKey: resolved.turnKey, items: resolved.items });
+      const nextStored =
+        resolved.items.length === 0 || dismissedKeys.get(agentId) === resolved.turnKey
+          ? null
+          : { turnKey: resolved.turnKey, items: resolved.items };
+      const broadcasted = await setSuggestions(agentId, nextStored);
+      if (newlyAttached && !broadcasted) {
+        await broadcast(agentId, { verifyAccess: true });
       }
 
-      // Continue remaining lookback budget only if attached status is still unrecovered.
-      if (!foundAttached && !attachedAgents.has(agentId)) {
-        while (pagesWalked < MAX_ATTACHED_LOOKBACK_PAGES && hasOlder && cursor != null) {
+      if (olderPageRequestFailed && prefs.genUiAutoYield) {
+        return { status: "failed", token };
+      }
+
+      // Continue remaining attached lookback budget only if attached status is still unrecovered.
+      let attachedPagesWalked = turnPagesWalked;
+      if (!attachedAgents.has(agentId)) {
+        while (attachedPagesWalked < MAX_ATTACHED_LOOKBACK_PAGES && hasOlder && cursor != null) {
           const older = await paseo.agents.ref(agentId).timeline.refetch({
             direction: "before",
             cursor,
             limit: ATTACHED_LOOKBACK_PAGE_LIMIT,
           });
-          if (!isTokenCurrent(agentId, token, epoch)) return;
+          if (!isTokenCurrent(agentId, token, epoch)) return { status: "stale" };
           if (older.error || !Array.isArray(older.entries) || older.entries.length === 0) break;
-          pagesWalked += 1;
+          attachedPagesWalked += 1;
           if (hasAttachedSignalInEntries(older.entries as readonly TimelineEntry[])) {
-            markAttached(agentId);
-            foundAttached = true;
+            await markAttached(agentId);
             break;
           }
           hasOlder = Boolean(older.hasOlder);
@@ -439,8 +664,11 @@ export default function contribute(server: PluginServerContext) {
           cursor = nextCursor;
         }
       }
+      return { status: "completed" };
     } catch {
-      // Ignore transient timeline fetch errors.
+      return isTokenCurrent(agentId, token, epoch)
+        ? { status: "failed", token }
+        : { status: "stale" };
     } finally {
       if (inFlightRefreshes.get(agentId)?.token === token) {
         inFlightRefreshes.delete(agentId);
@@ -448,12 +676,87 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
+  const refreshSubscribedAgentOnPrefChange = async (
+    agentId: string,
+    initialObservedToken: number,
+    observedEpoch: number,
+  ) => {
+    let observedToken = initialObservedToken;
+    const tried = new Set<PushFn>();
+    const canContinue = (token: number) =>
+      isTokenCurrent(agentId, token, observedEpoch) && !hasActiveRefresh(agentId);
+
+    while (canContinue(observedToken)) {
+      const subs = subscribers.get(agentId);
+      if (!subs || subs.size === 0) return;
+
+      let candidate: [PushFn, SubscriberEntry] | null = null;
+      for (const entry of subs.entries()) {
+        if (!tried.has(entry[0])) {
+          candidate = entry;
+          break;
+        }
+      }
+      if (!candidate) return;
+
+      const [push, subEntry] = candidate;
+      const { paseo } = subEntry;
+      tried.add(push);
+
+      const verifySeq = ++nextVerifySeq;
+      subEntry.latestVerifySeq = verifySeq;
+      const access = await verifyAgentAccess(paseo, agentId);
+      if (!canContinue(observedToken)) return;
+
+      const liveSubs = subscribers.get(agentId);
+      if (!liveSubs || liveSubs.size === 0) return;
+
+      const liveEntry = liveSubs.get(push);
+      const isLatestVerification =
+        Boolean(liveEntry && liveEntry.paseo === paseo && liveEntry.latestVerifySeq === verifySeq);
+
+      if (!access.ok) {
+        if (access.kind === "denied" && isLatestVerification && liveEntry) {
+          await revokeSubscriber(agentId, push, liveEntry);
+        }
+        continue;
+      }
+
+      // If this subscriber disconnected mid-check, do not trust its stale snapshot; try the next one.
+      if (!liveEntry || liveEntry.paseo !== paseo) {
+        continue;
+      }
+
+      if (!isEligibleAgent(access.agent)) {
+        if (isLatestVerification) {
+          await markExcluded(agentId);
+          return;
+        }
+        continue;
+      }
+
+      if (access.agent.status !== "idle") {
+        return;
+      }
+
+      const outcome = await refreshFromTimeline(paseo, agentId, null, {
+        skipEligibilityCheck: true,
+      });
+      if (outcome.status === "failed" && canContinue(outcome.token)) {
+        observedToken = outcome.token;
+        continue;
+      }
+      return;
+    }
+  };
+
   const applyPreferences = (raw: Partial<QuickReplyPreferences>) => {
     const next: QuickReplyPreferences = {
-      enabled: raw.enabled ?? true,
-      showStatusDot: raw.showStatusDot ?? true,
-      genUiAutoYield: raw.genUiAutoYield ?? true,
-      genUiFollowUpsFallback: raw.genUiFollowUpsFallback ?? true,
+      enabled: raw.enabled ?? DEFAULT_PREFS.enabled,
+      showStatusDot: raw.showStatusDot ?? DEFAULT_PREFS.showStatusDot,
+      genUiAutoYield: raw.genUiAutoYield ?? DEFAULT_PREFS.genUiAutoYield,
+      genUiFollowUpsFallback:
+        raw.genUiFollowUpsFallback ?? DEFAULT_PREFS.genUiFollowUpsFallback,
     };
     const prev = prefs;
     prefs = next;
@@ -463,94 +766,53 @@ export default function contribute(server: PluginServerContext) {
       prev.genUiAutoYield !== next.genUiAutoYield ||
       prev.genUiFollowUpsFallback !== next.genUiFollowUpsFallback;
 
-    if (!next.enabled) {
-      if (enabledChanged || resolveBehaviorChanged) {
-        globalEpoch += 1;
-        store.clear();
-      }
-      if (enabledChanged || dotChanged || resolveBehaviorChanged) {
-        for (const agentId of subscribers.keys()) broadcast(agentId);
-      }
-      return;
-    }
+    if (!enabledChanged && !dotChanged && !resolveBehaviorChanged) return;
 
-    if (resolveBehaviorChanged) {
-      // M4: Invalidate cached suggestions for all agents (including offline ones) so
-      // future resubscriptions recompute under the updated GenUI toggles.
+    if (resolveBehaviorChanged || (!next.enabled && enabledChanged)) {
+      // Invalidate cached suggestions for all agents (including offline ones) so
+      // future resubscriptions recompute under the updated preferences.
       globalEpoch += 1;
       store.clear();
     }
 
-    if (enabledChanged || dotChanged || resolveBehaviorChanged) {
-      for (const agentId of subscribers.keys()) broadcast(agentId);
-    }
+    for (const agentId of subscribers.keys()) void broadcast(agentId);
 
-    if (resolveBehaviorChanged || enabledChanged) {
-      for (const agentId of subscribers.keys()) {
-        if (excludedAgents.has(agentId)) continue;
-        const paseo = getSubscriberPaseo(agentId);
-        if (!paseo) continue;
-        const observedToken = refreshTokens.get(agentId) ?? invalidateAgent(agentId);
-        const observedEpoch = globalEpoch;
-        void verifyAgentAccess(paseo, agentId).then((agent) => {
-          if (!agent) return;
-          if (!isEligibleAgent(agent)) {
-            excludedAgents.add(agentId);
-            setSuggestions(agentId, null);
-            return;
-          }
-          const stillValid =
-            prefs.enabled &&
-            observedEpoch === globalEpoch &&
-            refreshTokens.get(agentId) === observedToken &&
-            !excludedAgents.has(agentId) &&
-            !hasActiveRefresh(agentId) &&
-            Boolean(subscribers.get(agentId)?.size);
-          if (!stillValid) return;
-          if (agent.status === "idle") {
-            const activePaseo = getSubscriberPaseo(agentId) ?? paseo;
-            void refreshFromTimeline(activePaseo, agentId, null, {
-              skipEligibilityCheck: true,
-            });
-          }
-        });
-      }
+    if (!next.enabled || (!enabledChanged && !resolveBehaviorChanged)) return;
+
+    for (const agentId of Array.from(subscribers.keys())) {
+      if (excludedAgents.has(agentId)) continue;
+      const observedToken = refreshTokens.get(agentId) ?? invalidateAgent(agentId);
+      void refreshSubscribedAgentOnPrefChange(agentId, observedToken, globalEpoch);
     }
   };
 
   const applySettingsState = (
-    state: { status?: unknown; values?: Partial<QuickReplyPreferences>; revision?: unknown },
+    state:
+      | PluginSettingsState<typeof quickReplySettings.schema>
+      | { status?: unknown; values?: Partial<QuickReplyPreferences> },
     source: "read" | "subscribe",
   ) => {
     if (source === "read" && receivedSubscribeUpdate) return;
     if (source === "subscribe") {
-      if (state.status !== "ready") return;
       receivedSubscribeUpdate = true;
     }
+    markPrefsReady();
+    // Fail closed on invalid settings states across both read and subscribe.
     if (state.status !== "ready" || !state.values) {
-      prefsLoaded = true;
       applyPreferences({ enabled: false });
       return;
     }
-    if (typeof state.revision === "number") {
-      if (state.revision < appliedRevision) return;
-      appliedRevision = state.revision;
-    }
-    prefsLoaded = true;
     applyPreferences(state.values);
   };
 
-  const prefsReady = Promise.resolve()
+  void Promise.resolve()
     .then(() => settings.read())
     .then((state) => {
-      applySettingsState(
-        state as { status?: unknown; values?: Partial<QuickReplyPreferences>; revision?: unknown },
-        "read",
-      );
+      applySettingsState(state, "read");
     })
     .catch(() => {
       if (!receivedSubscribeUpdate) {
-        prefsLoaded = true;
+        markPrefsReady();
         applyPreferences({ enabled: false });
       }
     });
@@ -562,10 +824,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const unsubSettings = settings.subscribe((state) => {
-    applySettingsState(
-      state as { status?: unknown; values?: Partial<QuickReplyPreferences>; revision?: unknown },
-      "subscribe",
-    );
+    applySettingsState(state, "subscribe");
   });
 
   server.handle(suggestionsWatchSub, async ({ agentId }, ctx) => {
@@ -573,51 +832,82 @@ export default function contribute(server: PluginServerContext) {
 
     // Always bind a non-undefined token so close/archive/turn.before invalidates this recovery check.
     const observedToken = refreshTokens.get(agentId) ?? invalidateAgent(agentId);
-    const observedEpoch = globalEpoch;
-    const agent = await verifyAgentAccess(ctx.paseo, agentId);
-    if (!agent) {
+    const firstAccess = await verifyAgentAccess(ctx.paseo, agentId);
+    if (!firstAccess.ok) {
       throw new Error(`Agent not accessible: ${agentId}`);
     }
-    if (!isEligibleAgent(agent)) {
-      excludedAgents.add(agentId);
+
+    let verifiedAgent = firstAccess.agent;
+    let verifiedToken = observedToken;
+    // If the agent lifecycle changed while verifying and now holds cached state (e.g. closed and
+    // reopened with the same ID), re-verify caller access before exposing cached suggestions.
+    if (
+      refreshTokens.get(agentId) !== observedToken &&
+      (store.has(agentId) || attachedAgents.has(agentId))
+    ) {
+      const latestToken = refreshTokens.get(agentId) ?? invalidateAgent(agentId);
+      const recheck = await verifyAgentAccess(ctx.paseo, agentId);
+      if (!recheck.ok) {
+        throw new Error(`Agent not accessible: ${agentId}`);
+      }
+      verifiedAgent = recheck.agent;
+      verifiedToken = latestToken;
     }
 
+    const ineligibleNow = !isEligibleAgent(verifiedAgent);
+    const verifiedTokenStillCurrent = refreshTokens.get(agentId) === verifiedToken;
+    if (ineligibleNow && verifiedTokenStillCurrent) {
+      await markExcluded(agentId);
+    }
+
+    // Never expose cached agent state if this caller's snapshot is ineligible or superseded.
+    const initialPayload =
+      !ineligibleNow && verifiedTokenStillCurrent
+        ? buildPayload(agentId)
+        : buildSanitizedPayload(agentId);
+
+    // Record delivered state before dispatching the async initial push and serialize pushes via
+    // inFlightPush so a mid-flight revoke queues a sanitized clear strictly after it.
+    const subEntry: SubscriberEntry = {
+      paseo: ctx.paseo,
+      deliveredState: initialPayload.items.length > 0 || initialPayload.attached,
+      deliveredItems: initialPayload.items.length > 0,
+      latestVerifySeq: ++nextVerifySeq,
+      inFlightPush: null,
+    };
     let subs = subscribers.get(agentId);
     if (!subs) {
       subs = new Map();
       subscribers.set(agentId, subs);
     }
-    subs.set(ctx.push, ctx.paseo);
+    subs.set(ctx.push, subEntry);
 
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      const current = subscribers.get(agentId);
-      if (!current) return;
-      current.delete(ctx.push);
-      if (current.size === 0) {
-        subscribers.delete(agentId);
-      }
+      pruneSubscriber(agentId, ctx.push, ctx.paseo);
     };
 
     try {
-      await ctx.push(buildPayload(agentId));
+      await enqueuePush(subEntry, ctx.push, initialPayload);
     } catch (err) {
       cleanup();
       throw err;
     }
 
-    const stillValid =
+    // Recover suggestions under latest prefs even if only settings changed while verifying access.
+    if (
+      !disposed &&
       prefs.enabled &&
-      observedEpoch === globalEpoch &&
+      !ineligibleNow &&
+      verifiedAgent.status === "idle" &&
       refreshTokens.get(agentId) === observedToken &&
       !store.has(agentId) &&
       !excludedAgents.has(agentId) &&
       !hasActiveRefresh(agentId) &&
-      Boolean(subscribers.get(agentId)?.has(ctx.push));
-
-    if (stillValid && agent.status === "idle") {
+      subscribers.get(agentId)?.has(ctx.push)
+    ) {
       void refreshFromTimeline(ctx.paseo, agentId, null, {
         skipEligibilityCheck: true,
       });
@@ -629,8 +919,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(suggestionsDismissRpc, async ({ agentId, turnKey }, ctx) => {
     await ensurePrefsReady();
     if (!turnKey) return false;
-    const agent = await verifyAgentAccess(ctx.paseo, agentId);
-    if (!agent) return false;
+    const access = await verifyAgentAccess(ctx.paseo, agentId);
+    if (!access.ok) return false;
     const current = store.get(agentId);
     if (current && current.turnKey !== turnKey) {
       return false;
@@ -638,7 +928,7 @@ export default function contribute(server: PluginServerContext) {
     dismissedKeys.set(agentId, turnKey);
     if (!current) return false;
     invalidateAgent(agentId);
-    setSuggestions(agentId, null);
+    await setSuggestions(agentId, null);
     return true;
   });
 
@@ -650,14 +940,14 @@ export default function contribute(server: PluginServerContext) {
     attachedAgents.delete(agentId);
     excludedAgents.delete(agentId);
     dismissedKeys.delete(agentId);
-    broadcast(agentId);
+    void broadcast(agentId, { sanitize: true });
   };
 
   const stops = [
     server.addHook("agent.open.before", async ({ request }) => {
       await ensurePrefsReady();
       if (request.background || isExcludedLabels(request.labels)) {
-        excludedAgents.add(request.agentId);
+        await markExcluded(request.agentId);
         return;
       }
       excludedAgents.delete(request.agentId);
@@ -665,7 +955,7 @@ export default function contribute(server: PluginServerContext) {
       if (request.purpose !== "interactive") return;
       if (!request.capabilities.appendSystemPrompt) return;
 
-      markAttached(request.agentId);
+      void markAttached(request.agentId);
       const existing = request.appendSystemPrompt ?? [];
       if (existing.some((part) => part.includes(PROMPT_TAG))) return;
       const instruction = buildSystemInstruction({
@@ -679,14 +969,14 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.turn.before", async ({ agent }) => {
       if (agent.background || agent.parentAgentId || excludedAgents.has(agent.id)) return;
       invalidateAgent(agent.id);
-      setSuggestions(agent.id, null);
+      await setSuggestions(agent.id, null);
     }),
     server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo }) => {
       await ensurePrefsReady();
       if (agent.background || agent.parentAgentId || excludedAgents.has(agent.id)) return;
       if (outcome.kind !== "completed") {
         invalidateAgent(agent.id);
-        setSuggestions(agent.id, null);
+        await setSuggestions(agent.id, null);
         return;
       }
       await refreshFromTimeline(paseo, agent.id, turnId);
@@ -700,7 +990,9 @@ export default function contribute(server: PluginServerContext) {
   ];
 
   return async () => {
+    disposed = true;
     globalEpoch += 1;
+    markPrefsReady();
     unsubSettings();
     for (const stop of stops) stop();
     store.clear();
@@ -708,6 +1000,7 @@ export default function contribute(server: PluginServerContext) {
     excludedAgents.clear();
     dismissedKeys.clear();
     refreshTokens.clear();
+    broadcastVersions.clear();
     inFlightRefreshes.clear();
     subscribers.clear();
   };

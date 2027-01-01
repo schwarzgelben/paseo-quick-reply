@@ -2,6 +2,23 @@
 
 All notable changes to `paseo-quick-reply` are documented in this file.
 
+## [0.2.4] - 2027-01-02
+
+### Fixed
+- **Per-subscriber live access & eligibility enforcement**: re-verified caller visibility and agent eligibility (`background` / excluded labels) on every state-exposing broadcast (`items`, `turnKey`, or `attached`), serialized per-subscriber pushes via `inFlightPush` so mid-flight access revocations always queue a sanitized clear strictly after in-flight initial pushes, gated negative pruning with subscriber-scoped verification sequence numbers (`latestVerifySeq`), and cleared prior-turn suggestions on transient verification errors during `agent.turn.before` without dropping healthy subscriptions.
+- **Watch, preference-refresh & long-turn lookback races**: re-verified caller access when the agent lifecycle changes during initial `suggestions.watch` verification (e.g. close/reopen with the same ID) and prevented ineligible/superseded snapshots from exposing cached state; expanded current-turn lookback budget up to 5 older pages (230 entries) with conservative auto-yield on incomplete boundaries and fallback to remaining live subscribers across verify, tail, and older-page failures; treated `invalid` settings states consistently as fail-closed across `read()` and `subscribe()` while waking cold-start hooks immediately on early `subscribe()`.
+- **Draft echo reconciliation**: switched `ManagedDraftState` pending echo tracking to an ordered FIFO queue (`pendingEchoes`) so rapid repeated writes (`A -> B -> A`), multi-select toggles, and host-coalesced echoes preserve plugin provenance without settling prematurely.
+- **Command filtering, GenUI scanning & package verifier**: replaced the recursive `rm` regex with a command-segment tokenizer covering quoted flags, fd/file redirections (`2>&1`, `>--`, `&>`, `-r>log`), nested quoted shell invocations, English apostrophes, and colon/CJK punctuation boundaries without cross-command false positives; extended multiline expression continuation and commented member-call checks in `shared/genui.ts`; expanded `scripts/verify-package.mjs` to cover `.mts`/`.cts`, all test/spec naming conventions, and parenthesized/comma/concatenated/template dynamic `import()` and `require()` checks (with dedicated unit tests in `verify-package.test.mjs`).
+
+### Changed
+- **Codebase simplification & redundancy cleanup**: consolidated repeated subscriber revocation, sanitized clearing, lifecycle token checks, push tracking, preference transitions, and draft reconciliation paths across `index.server.ts`, `index.client.tsx`, `shared/*.ts`, and `scripts/verify-package.mjs`; removed unused exports/helpers (`isSameSelection`, `formatSelectedPrompt`, stale `agentId`-reset effect) and deduplicated overlapping tests (75 passing tests total).
+
+### 中文摘要
+- 权限与广播竞态加固：所有暴露会话状态（`items`/`turnKey`/`attached`）的广播均按订阅者实时复核访问权限与 Agent 资格；通过 `inFlightPush` 串行化单订阅者推送，确保首包在途期间撤权时净化清空包严格排在其后；以订阅者级校验序号（`latestVerifySeq`）隔离过期否定结果，并在 `turn.before` 遭遇瞬态校验错误时仍清空上一轮残留候选且保留订阅。
+- 订阅恢复、设置刷新与长回合回溯加固：首次 `watch` 校验期间发生会话重开时二次复核权限且不透出旧缓存；当前回合向前翻页预算扩展至 5 页（230 条）并在边界不完整时保守退让，设置刷新期间首订阅者断开或翻页报错时自动回退至其余在线订阅者；`settings` 的 `invalid` 状态在 `read()` 与 `subscribe()` 下统一 fail-closed，且早到的 `subscribe()` 立即唤醒冷启动钩子。
+- 输入框草稿与提取/构建校验加固：`ManagedDraftState` 改为有序 FIFO 队列（`pendingEchoes`），修复 400ms 宽限窗口内 `A -> B -> A` 重复写入提前结束同步的问题；以命令分段分词器替代递归 `rm` 正则，覆盖引号选项、重定向、嵌套子 Shell 及中英文标点边界；完善 GenUI 多行表达式续接与带注释成员调用过滤；升级 `verify-package.mjs` 覆盖 `.mts`/`.cts`、全量测试文件命名及变形动态 `import`/`require` 拦截，并补充 `verify-package.test.mjs`。
+- 全仓精简与文档同步：合并服务端/客户端/共享模块重复控制流与状态同步路径，清理未用导出、历史兼容残留与重叠测试，并同步更新 `README.md` 测试说明（75 项测试全通）。
+
 ## [0.2.3] - 2027-01-02
 
 ### Added

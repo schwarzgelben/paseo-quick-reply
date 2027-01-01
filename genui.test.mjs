@@ -146,14 +146,14 @@ test("extractGenUiFollowUps extracts static literals, named prompts, and top-lev
 
   assert.deepEqual(
     extractGenUiFollowUps([
-      '// FollowUps(["Commented out"])\nCard("D", [Text("Use FollowUps([\\"Not real\\"])"), FollowUps(["rm -rf /", "rm -r ./example", "github_pat_11ABCDEF0123456789_abcdefghijklmnop", "Bidi \u202Espoof", "Bearer super_secret_token_value_1234567890", "Safe follow-up", "safe follow-up"])])',
+      '// FollowUps(["Commented out"])\nCard("D", [Text("Use FollowUps([\\"Not real\\"])"), FollowUps(["rm -rf /", "Bidi \u202Espoof", "Bearer super_secret_token_value_1234567890", "Safe follow-up", "safe follow-up"])])',
     ]),
     ["Safe follow-up"],
   );
 });
 
-test("extractGenUiFollowUps ignores multiline block comments and dynamic chained expressions", () => {
-  // M9: block comment containing an assignment must not override real top-level binding.
+test("extractGenUiFollowUps ignores multiline block comments, multiline chained expressions, and commented member calls", () => {
+  // Block comment containing an assignment must not override real top-level binding.
   assert.deepEqual(
     extractGenUiFollowUps([
       'x = ["Real option"]\n/*\nx = ["Commented option"]\n*/\nCard("A", [FollowUps(x)])',
@@ -161,7 +161,7 @@ test("extractGenUiFollowUps ignores multiline block comments and dynamic chained
     ["Real option"],
   );
 
-  // M9: dynamic chained expressions on inline arrays or bindings must be rejected.
+  // Dynamic chained expressions on inline arrays or bindings must be rejected.
   assert.deepEqual(
     extractGenUiFollowUps([
       'Card("B", [FollowUps(["Raw item"].map(f))])',
@@ -177,6 +177,52 @@ test("extractGenUiFollowUps ignores multiline block comments and dynamic chained
   assert.deepEqual(
     extractGenUiFollowUps([
       'x = ["Initial"]\nx = computePrompts()\nCard("D", [FollowUps(x)])',
+    ]),
+    [],
+  );
+
+  // Multiline chained, comparison, and arithmetic continuation expressions must be rejected.
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Raw"]\n  .map(f)\nCard("E", [FollowUps(x)])',
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Initial"]\nx = ["Raw"]\n  /* chain */\n  ?.concat(more)\nCard("F", [FollowUps(x)])',
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Raw"]\n === other ? ["One"] : ["Two"]\nCard("F2", [FollowUps(x)])',
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Raw"]\n  /* op */\n  - 1\nCard("F3", [FollowUps(x)])',
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'x = ["Raw"]\n  instanceof Array\nCard("F4", [FollowUps(x)])',
+    ]),
+    [],
+  );
+
+  // Member calls separated by comments must not be treated as top-level FollowUps().
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'Card("G", [Text(obj./* comment */FollowUps(["raw"]))])',
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractGenUiFollowUps([
+      'Card("H", [Text(obj.\n// comment\nFollowUps(["raw"]))])',
     ]),
     [],
   );

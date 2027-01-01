@@ -65,7 +65,7 @@ npm run check
 ```
 
 - `npm run typecheck`: runs `tsc --noEmit`
-- `npm test`: runs `node --test extract.test.mjs genui.test.mjs selection.test.mjs client.test.mjs server.test.mjs`
+- `npm test`: runs `node --test extract.test.mjs genui.test.mjs selection.test.mjs client.test.mjs server.test.mjs verify-package.test.mjs`
 - `npm run verify:pkg`: validates manifest assets, `OVERVIEW*.md` registry rules, cross-platform client boundaries, and `npm pack` tarball contents
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.

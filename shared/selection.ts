@@ -12,19 +12,14 @@ export interface ManagedDraftState {
   writtenPrompt: string;
   /** True while waiting for the host composer to echo `writtenPrompt` within the grace window. */
   pending: boolean;
-  /** Recent prompts written by Quick Reply during the current grace window to ignore stale echoes. */
-  recentWrittenPrompts: string[];
+  /** Ordered FIFO queue of prompts written by Quick Reply awaiting host echoes in the grace window. */
+  pendingEchoes: string[];
 }
 
-export interface EffectiveDraftState {
+interface EffectiveDraftState {
   baseDraft: string;
   selected: string[];
   isManaged: boolean;
-}
-
-/** Join selected quick-reply candidates into a single composer prompt, preserving selection order. */
-export function formatSelectedPrompt(selected: readonly string[]): string {
-  return selected.join("\n");
 }
 
 /**
@@ -37,7 +32,7 @@ export function composePrompt(
   selected: readonly string[],
 ): string {
   if (selected.length === 0) return baseDraft;
-  const suffix = formatSelectedPrompt(selected);
+  const suffix = selected.join("\n");
   if (baseDraft.length === 0) return suffix;
   const separator =
     baseDraft.endsWith("\n") || baseDraft.endsWith("\r") ? "" : "\n";
@@ -71,14 +66,6 @@ export function toggleSelectedItem(
     return valid.filter((entry) => entry !== item);
   }
   return [...valid, item];
-}
-
-export function isSameSelection(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 }
 
 /**
@@ -115,8 +102,6 @@ export function applyDraftSelection(params: {
   nextSelected: readonly string[];
   items: readonly string[];
 }): {
-  baseDraft: string;
-  sanitized: string[];
   nextPrompt: string;
   managed: ManagedDraftState | null;
 } {
@@ -129,12 +114,9 @@ export function applyDraftSelection(params: {
   const nextPrompt = composePrompt(effective.baseDraft, sanitized);
 
   const alreadySettled =
-    (!params.currentManaged || !params.currentManaged.pending) &&
-    nextPrompt === params.currentPrompt;
+    !params.currentManaged?.pending && nextPrompt === params.currentPrompt;
   if (alreadySettled) {
     return {
-      baseDraft: effective.baseDraft,
-      sanitized,
       nextPrompt,
       managed:
         sanitized.length > 0
@@ -143,39 +125,32 @@ export function applyDraftSelection(params: {
               selected: sanitized,
               writtenPrompt: nextPrompt,
               pending: false,
-              recentWrittenPrompts: [],
+              pendingEchoes: [],
             }
           : null,
     };
   }
 
-  const recentSet = new Set<string>(
-    params.currentManaged?.pending ? params.currentManaged.recentWrittenPrompts : [],
-  );
-  recentSet.add(params.currentPrompt);
-  if (params.currentManaged) {
-    recentSet.add(params.currentManaged.writtenPrompt);
-  }
-  recentSet.add(nextPrompt);
+  const pendingEchoes = params.currentManaged?.pending
+    ? [...params.currentManaged.pendingEchoes, nextPrompt]
+    : [nextPrompt];
 
   return {
-    baseDraft: effective.baseDraft,
-    sanitized,
     nextPrompt,
     managed: {
       baseDraft: effective.baseDraft,
       selected: sanitized,
       writtenPrompt: nextPrompt,
       pending: true,
-      recentWrittenPrompts: Array.from(recentSet),
+      pendingEchoes,
     },
   };
 }
 
 /**
  * Reconcile managed draft provenance against an incoming composer prompt update.
- * Preserves provenance across stale echoes during the grace window, settles once the
- * expected prompt echoes, and immediately yields to any manual user edit.
+ * Consumes ordered pending echoes across rapid writes (including repeated targets like A -> B -> A
+ * and host-coalesced echoes) during the grace window, and immediately yields to manual user edits.
  */
 export function reconcileDraftOnPrompt(params: {
   managed: ManagedDraftState | null;
@@ -191,30 +166,25 @@ export function reconcileDraftOnPrompt(params: {
     return { managed: null, keepWaiting: false };
   }
 
-  const sanitized = sanitizeSelectedItems(managed.selected, items);
-  const expected = composePrompt(managed.baseDraft, sanitized);
-
-  if (prompt === expected) {
-    if (sanitized.length === 0) {
-      return { managed: null, keepWaiting: false };
+  if (managed.pending && withinGrace && managed.pendingEchoes.length > 0) {
+    const matchIdx = managed.pendingEchoes.indexOf(prompt);
+    if (matchIdx >= 0) {
+      const remainingEchoes = managed.pendingEchoes.slice(matchIdx + 1);
+      if (remainingEchoes.length > 0) {
+        return {
+          managed: { ...managed, pendingEchoes: remainingEchoes },
+          keepWaiting: true,
+        };
+      }
     }
-    return {
-      managed: {
-        baseDraft: managed.baseDraft,
-        selected: sanitized,
-        writtenPrompt: expected,
-        pending: false,
-        recentWrittenPrompts: [],
-      },
-      keepWaiting: false,
-    };
   }
 
-  if (managed.pending && withinGrace && managed.recentWrittenPrompts.includes(prompt)) {
-    return { managed, keepWaiting: true };
-  }
-
-  return { managed: null, keepWaiting: false };
+  const settled = settleDraftAfterGrace({
+    managed,
+    currentPrompt: prompt,
+    items,
+  });
+  return { managed: settled, keepWaiting: false };
 }
 
 /**
@@ -235,7 +205,7 @@ export function settleDraftAfterGrace(params: {
       selected: sanitized,
       writtenPrompt: expected,
       pending: false,
-      recentWrittenPrompts: [],
+      pendingEchoes: [],
     };
   }
   return null;

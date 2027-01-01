@@ -1,6 +1,6 @@
 import { isHideableUnclosedBlock, parseCandidateLines } from "./extract.ts";
 
-export interface CodeBlockVisibilityInput {
+interface CodeBlockVisibilityInput {
   context: string;
   phase: string;
   closed: boolean;
@@ -74,5 +74,5 @@ export function shouldShowStatusDot({
   running: boolean;
   showStatusDot: boolean;
 }): boolean {
-  return Boolean(enabled && showStatusDot && (attached || running));
+  return enabled && showStatusDot && (attached || running);
 }

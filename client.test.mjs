@@ -136,7 +136,7 @@ test("shouldShowStatusDot respects enabled, setting toggle, and attachment/runni
 });
 
 // ---------------------------------------------------------------------------
-// L2: Real index.client.tsx React lifecycle & interaction harness
+// Real index.client.tsx React lifecycle & interaction harness
 // ---------------------------------------------------------------------------
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -593,7 +593,7 @@ function createClientFixture() {
   };
 }
 
-test("L2/H1/H2/M6/M7: QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and clears on subscription close", async () => {
+test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and clears on subscription close", async () => {
   const contribute = await loadClientContribute();
   const fixture = createClientFixture();
   globalThis.__quickReplyClientTest.sdkState = fixture.sdkState;
@@ -636,7 +636,7 @@ test("L2/H1/H2/M6/M7: QuickReplyFooter preserves hand-typed drafts, isolates age
   });
   let tree = renderFor("agent-a");
 
-  // H1: Clicking "Show diff" must preserve user's hand-typed "Run tests" line and append below it.
+  // Clicking "Show diff" preserves user's hand-typed "Run tests" line and appends below it.
   const chips = () =>
     collectNodes(
       tree,
@@ -653,7 +653,7 @@ test("L2/H1/H2/M6/M7: QuickReplyFooter preserves hand-typed drafts, isolates age
   assert.equal(composerA.prompt, "先别提交\nRun tests\nRun tests");
   tree = renderFor("agent-a");
 
-  // H2: Toggling off with Shift+click restores verbatim CRLF + trailing spaces draft on a fresh turn.
+  // Toggling off with Shift+click restores verbatim CRLF + trailing spaces draft on a fresh turn.
   const verbatimDraft = "a\r\nb\r\n\r\n   ";
   composerA.prompt = verbatimDraft;
   fixture.emit({
@@ -687,12 +687,12 @@ test("L2/H1/H2/M6/M7: QuickReplyFooter preserves hand-typed drafts, isolates age
     handled: false,
   });
 
-  // M7: Switching to agent-b immediately remounts via key={agentId} with zero stale agent-a chips.
+  // Switching to agent-b immediately remounts via key={agentId} with zero stale agent-a chips.
   tree = renderFor("agent-b");
   assert.equal(chips().length, 0);
   assert.equal(composerB.prompt, "Draft on B");
 
-  // M6: When subscription enters closed/error, chips clear and Tab scope disables immediately.
+  // When subscription enters closed/error, chips clear and Tab scope disables immediately.
   fixture.emit({
     agentId: "agent-b",
     turnKey: "turn-b1",
@@ -729,6 +729,77 @@ test("L2/H1/H2/M6/M7: QuickReplyFooter preserves hand-typed drafts, isolates age
     showStatusDot: true,
   });
   assert.equal(fixture.codeBlockRegistrations.length, 2);
+
+  host.unmount();
+  await dispose();
+});
+
+test("QuickReplyFooter preserves Tab cycling and chip replacement across delayed A -> B -> A echoes", async () => {
+  const contribute = await loadClientContribute();
+  const fixture = createClientFixture();
+  globalThis.__quickReplyClientTest.sdkState = fixture.sdkState;
+  const host = createHookHost();
+  clientTestRuntime.host = host;
+
+  const dispose = contribute(fixture.client);
+  const Footer = fixture.getFooter();
+
+  // Delayed-echo composer: setPrompt records queued writes without updating composer.prompt yet.
+  const queuedEchoes = [];
+  const delayedComposer = {
+    prompt: "",
+    setPrompt(next) {
+      queuedEchoes.push(next);
+    },
+    async focus() {},
+  };
+  fixture.sdkState.composers.set("agent-delay", delayedComposer);
+  fixture.sdkState.agents.set("agent-delay", { status: "idle" });
+
+  const renderDelay = () =>
+    host.render({
+      $$typeof: "el",
+      type: Footer,
+      key: null,
+      props: {
+        agentId: "agent-delay",
+        theme: fixture.theme,
+        layout: { platform: "web", compact: false },
+      },
+    });
+
+  renderDelay();
+  fixture.emit({
+    agentId: "agent-delay",
+    turnKey: "turn-delay",
+    items: ["Run tests", "Show diff"],
+    attached: true,
+    enabled: true,
+    showStatusDot: true,
+  });
+  let tree = renderDelay();
+
+  // Press Tab three times before any echo arrives: Run tests -> Show diff -> Run tests.
+  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
+  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
+  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
+  assert.deepEqual(queuedEchoes, ["Run tests", "Show diff", "Run tests"]);
+
+  // Deliver all three delayed echoes in order.
+  for (const echo of queuedEchoes) {
+    delayedComposer.prompt = echo;
+    tree = renderDelay();
+  }
+
+  // Provenance must survive: Tab scope stays active and clicking Show diff replaces instead of appending.
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
+  const chips = collectNodes(
+    tree,
+    (n) => n.type === "Pressable" && n.props.accessibilityLabel !== "Dismiss quick replies",
+  );
+  queuedEchoes.length = 0;
+  chips[1].props.onPress({ shiftKey: false });
+  assert.deepEqual(queuedEchoes, ["Show diff"]);
 
   host.unmount();
   await dispose();
