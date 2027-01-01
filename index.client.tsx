@@ -33,7 +33,14 @@ import {
   SettingsSwitch,
   Shortcut,
 } from "@getpaseo/plugin/client/ui";
-import { FENCE_LANG, isHideableUnclosedBlock, parseCandidateLines } from "./shared/extract.ts";
+import { FENCE_LANG } from "./shared/extract.ts";
+import {
+  shouldDeclineTabForElement,
+  shouldHideNextRepliesBlock,
+  shouldShowStatusDot,
+  shouldShowTabShortcut,
+  type ActiveElementLike,
+} from "./shared/client-logic.ts";
 import {
   matchSelectedItems,
   nextOptimisticAfterApply,
@@ -64,6 +71,15 @@ const messages = defineTranslations({
       settingsEnabledLabel: "Enable quick reply suggestions",
       settingsEnabledHint:
         "Show 1-3 reply suggestions above the composer after each turn. Click to switch, Shift+click or long-press to multi-select, or press Tab to cycle (applies to newly opened sessions).",
+      settingsStatusDotLabel: "Show session status dot",
+      settingsStatusDotHint:
+        "Display the green attachment and running indicator dot at the top-right edge above the composer.",
+      settingsGenUiAutoYieldLabel: "Auto-yield on interactive GenUI cards",
+      settingsGenUiAutoYieldHint:
+        "Hide quick reply suggestions when the turn renders an interactive submission or approval Generative UI card (Form, Plan, Decision, Findings, or Send buttons).",
+      settingsGenUiFollowUpsLabel: "Fallback to GenUI FollowUps",
+      settingsGenUiFollowUpsHint:
+        "Extract static prompt strings from Generative UI FollowUps(...) cards when the reply omits a next-replies block.",
       settingsUnavailable: "Quick Reply settings unavailable.",
     },
     "zh-CN": {
@@ -75,6 +91,15 @@ const messages = defineTranslations({
       settingsEnabledLabel: "启用快捷回复建议",
       settingsEnabledHint:
         "回合结束后在输入框上方提供 1–3 条候选回复，支持单击切换、Shift+单击或长按多选拼接与 Tab 循环填入（仅对开启后新创建或重开的会话生效）。",
+      settingsStatusDotLabel: "显示会话状态绿点",
+      settingsStatusDotHint:
+        "在输入框上方右边缘显示插件挂载与 Agent 运行态绿色指示点。",
+      settingsGenUiAutoYieldLabel: "GenUI 交互卡片自动退让",
+      settingsGenUiAutoYieldHint:
+        "当本轮包含需要提交或审批的 Generative UI 交互卡片（Form、Plan、Decision、Findings 或提交型 Button）时自动隐藏快捷回复栏。",
+      settingsGenUiFollowUpsLabel: "从 GenUI FollowUps 兜底提取",
+      settingsGenUiFollowUpsHint:
+        "当回复未输出 next-replies 代码块时，自动从 Generative UI 卡片的静态 FollowUps(...) 提取候选回复。",
       settingsUnavailable: "快捷回复设置暂不可用。",
     },
   },
@@ -116,44 +141,19 @@ function isShiftPressEvent(event: GestureResponderEvent, fallbackShiftHeld: bool
 /** Avoid hijacking Tab when web focus is inside a terminal or an unrelated form field. */
 function shouldDeclineTabOnWeb(): boolean {
   const doc = (globalThis as { document?: { activeElement?: unknown } }).document;
-  const el = doc?.activeElement as
-    | {
-        tagName?: string;
-        isContentEditable?: boolean;
-        closest?: (selector: string) => unknown;
-      }
-    | null
-    | undefined;
-  if (!el || typeof el.closest !== "function") return false;
-  if (el.closest("[data-testid='terminal-surface']") || el.closest(".xterm")) {
-    return true;
-  }
-  if (el.closest("[data-testid='message-input-root']")) {
-    return false;
-  }
-  const tag = el.tagName?.toLowerCase();
-  return Boolean(
-    el.isContentEditable || tag === "input" || tag === "textarea" || tag === "select",
-  );
+  return shouldDeclineTabForElement(doc?.activeElement as ActiveElementLike | null | undefined);
 }
 
-function StatusDot({
-  running,
+function RunningStatusDot({
   color,
   label,
 }: {
-  running: boolean;
   color: string;
   label: string;
 }) {
   const pulse = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    if (!running) {
-      pulse.stopAnimation();
-      pulse.setValue(0);
-      return;
-    }
     const useNativeDriver = Platform.OS !== "web";
     const anim = Animated.loop(
       Animated.sequence([
@@ -172,8 +172,11 @@ function StatusDot({
       ]),
     );
     anim.start();
-    return () => anim.stop();
-  }, [pulse, running]);
+    return () => {
+      anim.stop();
+      pulse.setValue(0);
+    };
+  }, [pulse]);
 
   const ringScale = pulse.interpolate({
     inputRange: [0, 1],
@@ -195,35 +198,64 @@ function StatusDot({
       accessibilityLabel={label}
       style={styles.statusDotWrap}
     >
-      {running ? (
-        <Animated.View
-          pointerEvents="none"
-          style={[
-            styles.statusDotRing,
-            {
-              backgroundColor: color,
-              opacity: ringOpacity,
-              transform: [{ scale: ringScale }],
-            },
-          ]}
-        />
-      ) : (
-        <View
-          pointerEvents="none"
-          style={[
-            styles.statusDotHalo,
-            {
-              backgroundColor: color,
-            },
-          ]}
-        />
-      )}
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.statusDotRing,
+          {
+            backgroundColor: color,
+            opacity: ringOpacity,
+            transform: [{ scale: ringScale }],
+          },
+        ]}
+      />
       <Animated.View
         style={[
           styles.statusDotCore,
           {
             backgroundColor: color,
-            opacity: running ? coreOpacity : 0.92,
+            opacity: coreOpacity,
+          },
+        ]}
+      />
+    </View>
+  );
+}
+
+function StatusDot({
+  running,
+  color,
+  label,
+}: {
+  running: boolean;
+  color: string;
+  label: string;
+}) {
+  if (running) {
+    return <RunningStatusDot color={color} label={label} />;
+  }
+  return (
+    <View
+      accessible
+      accessibilityRole="text"
+      accessibilityLabel={label}
+      style={styles.statusDotWrap}
+    >
+      <View
+        pointerEvents="none"
+        style={[
+          styles.statusDotHalo,
+          {
+            backgroundColor: color,
+          },
+        ]}
+      />
+      <View
+        style={[
+          styles.statusDotCore,
+          {
+            backgroundColor: color,
+            opacity: 0.92,
           },
         ]}
       />
@@ -244,6 +276,7 @@ function QuickReplyFooter({
     items: [],
     attached: false,
     enabled: true,
+    showStatusDot: true,
   });
   const [optimisticSelection, setOptimisticSelection] = useState<string[] | null>(null);
   const optimisticSelectionRef = useRef<string[] | null>(null);
@@ -310,7 +343,14 @@ function QuickReplyFooter({
 
   useEffect(() => {
     clearReconcileTimer();
-    setState({ agentId, turnKey: "", items: [], attached: false, enabled: true });
+    setState({
+      agentId,
+      turnKey: "",
+      items: [],
+      attached: false,
+      enabled: true,
+      showStatusDot: true,
+    });
     prevTurnKeyRef.current = "";
     updateOptimistic(null);
     prevPromptRef.current = "";
@@ -488,7 +528,12 @@ function QuickReplyFooter({
   }, [agentId, clearReconcileTimer, dismiss, state.turnKey, updateOptimistic]);
 
   const isRunning = agent?.status === "running";
-  const showStatusDot = state.enabled && (state.attached || isRunning);
+  const showStatusDot = shouldShowStatusDot({
+    enabled: state.enabled,
+    attached: state.attached,
+    running: isRunning,
+    showStatusDot: state.showStatusDot ?? true,
+  });
   const hasItems = state.items.length > 0;
 
   if (!hasItems && !showStatusDot) return null;
@@ -524,7 +569,12 @@ function QuickReplyFooter({
         {state.items.map((text, idx) => {
           const selectionOrder = activeSelected.indexOf(text);
           const isSelected = selectionOrder !== -1;
-          const showTabHint = idx === nextTabIdx;
+          const showTabHint = shouldShowTabShortcut({
+            platform: layout.platform,
+            canTabCycle,
+            idx,
+            nextTabIdx,
+          });
 
           return (
             <Pressable
@@ -537,26 +587,37 @@ function QuickReplyFooter({
               accessibilityLabel={text}
               style={(pressState) => {
                 const hovered = isHovered(pressState);
+                const compactStyle = layout.compact ? styles.chipCompact : undefined;
+                const pressedTransform = pressState.pressed
+                  ? { transform: [{ scale: 0.985 }] }
+                  : undefined;
                 if (isSelected) {
                   return [
                     styles.chip,
+                    compactStyle,
                     {
                       borderColor: theme.colors.accent,
                       backgroundColor: theme.colors.accent,
                       opacity: pressState.pressed ? 0.84 : hovered ? 0.93 : 1,
                     },
+                    pressedTransform,
                   ];
                 }
                 return [
                   styles.chip,
+                  compactStyle,
                   {
-                    borderColor: hovered ? theme.colors.foregroundMuted : theme.colors.border,
+                    borderColor:
+                      pressState.pressed || hovered
+                        ? theme.colors.foregroundMuted
+                        : theme.colors.border,
                     backgroundColor:
                       pressState.pressed || hovered
                         ? theme.colors.surface2
                         : theme.colors.surface1,
                     opacity: pressState.pressed ? 0.86 : 1,
                   },
+                  pressedTransform,
                 ];
               }}
             >
@@ -681,6 +742,11 @@ function QuickReplySettings({
       </Text>
     );
   }
+  const savePatch = (patch: Partial<typeof settings.values>) => {
+    void settings.save({ ...settings.values, ...patch }, settings.revision);
+  };
+  const subDisabled = settings.saving || !settings.values.enabled;
+
   return (
     <ScrollView contentContainerStyle={styles.settingsContainer}>
       <SettingsSection title={t("settingsTitle")}>
@@ -690,9 +756,28 @@ function QuickReplySettings({
             hint={t("settingsEnabledHint")}
             value={settings.values.enabled}
             disabled={settings.saving}
-            onValueChange={(enabled) => {
-              void settings.save({ ...settings.values, enabled }, settings.revision);
-            }}
+            onValueChange={(enabled) => savePatch({ enabled })}
+          />
+          <SettingsSwitch
+            label={t("settingsStatusDotLabel")}
+            hint={t("settingsStatusDotHint")}
+            value={settings.values.showStatusDot}
+            disabled={subDisabled}
+            onValueChange={(showStatusDot) => savePatch({ showStatusDot })}
+          />
+          <SettingsSwitch
+            label={t("settingsGenUiAutoYieldLabel")}
+            hint={t("settingsGenUiAutoYieldHint")}
+            value={settings.values.genUiAutoYield}
+            disabled={subDisabled}
+            onValueChange={(genUiAutoYield) => savePatch({ genUiAutoYield })}
+          />
+          <SettingsSwitch
+            label={t("settingsGenUiFollowUpsLabel")}
+            hint={t("settingsGenUiFollowUpsHint")}
+            value={settings.values.genUiFollowUpsFallback}
+            disabled={subDisabled}
+            onValueChange={(genUiFollowUpsFallback) => savePatch({ genUiFollowUpsFallback })}
           />
         </SettingsCard>
       </SettingsSection>
@@ -748,6 +833,7 @@ function NextRepliesCodeBlock({
 
 const styles = StyleSheet.create({
   dotOnlyRow: {
+    width: "100%",
     flexDirection: "row",
     justifyContent: "flex-end",
     alignItems: "center",
@@ -755,6 +841,7 @@ const styles = StyleSheet.create({
     paddingBottom: 4,
   },
   barRow: {
+    width: "100%",
     flexDirection: "row",
     alignItems: "flex-end",
     justifyContent: "space-between",
@@ -783,6 +870,11 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 10,
     borderWidth: 1,
+  },
+  chipCompact: {
+    minHeight: 34,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
   },
   iconSlot: {
     flexShrink: 0,
@@ -819,6 +911,7 @@ const styles = StyleSheet.create({
   },
   trailingStatus: {
     flexShrink: 0,
+    alignSelf: "flex-end",
     height: 32,
     justifyContent: "center",
     alignItems: "center",
@@ -878,16 +971,7 @@ export default function contribute(client: PluginClientContext) {
       id: "hide-next-replies",
       languages: [FENCE_LANG],
       render: (input) => {
-        if (input.context !== "agent") return null;
-        if (input.phase === "complete") {
-          if (input.closed) {
-            if (parseCandidateLines(input.code).length === 0) {
-              return null;
-            }
-          } else if (!isHideableUnclosedBlock(input.code)) {
-            return null;
-          }
-        }
+        if (!shouldHideNextRepliesBlock(input)) return null;
         return (
           <NextRepliesCodeBlock
             code={input.code}

@@ -8,6 +8,9 @@ export const quickReplySettings = defineSettings({
   version: 1,
   schema: z.object({
     enabled: z.boolean().default(true),
+    showStatusDot: z.boolean().default(true),
+    genUiAutoYield: z.boolean().default(true),
+    genUiFollowUpsFallback: z.boolean().default(true),
   }),
 });
 
@@ -19,6 +22,7 @@ export const SuggestionsStateSchema = z.object({
   items: z.array(z.string().min(1).max(MAX_SUGGESTION_LEN)).max(MAX_SUGGESTIONS),
   attached: z.boolean().default(false),
   enabled: z.boolean().default(true),
+  showStatusDot: z.boolean().default(true),
 });
 
 export type SuggestionsState = z.infer<typeof SuggestionsStateSchema>;

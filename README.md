@@ -31,7 +31,7 @@ From [npm](https://www.npmjs.com/package/paseo-quick-reply) (recommended):
 ```sh
 paseo plugin install npm:paseo-quick-reply
 # or pin a specific version
-paseo plugin install npm:paseo-quick-reply@0.2.1
+paseo plugin install npm:paseo-quick-reply@<version>
 ```
 
 From GitHub:
@@ -65,7 +65,10 @@ npm run check
 ```
 
 - `npm run typecheck`: runs `tsc --noEmit`
-- `npm test`: runs `node --test extract.test.mjs genui.test.mjs selection.test.mjs server.test.mjs`
+- `npm test`: runs `node --test extract.test.mjs genui.test.mjs selection.test.mjs client.test.mjs server.test.mjs`
+- `npm run verify:pkg`: validates manifest assets, `OVERVIEW*.md` registry rules, cross-platform client boundaries, and `npm pack` tarball contents
+
+See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 
@@ -93,7 +96,7 @@ npm run check
 ```sh
 paseo plugin install npm:paseo-quick-reply
 # 或指定版本
-paseo plugin install npm:paseo-quick-reply@0.2.1
+paseo plugin install npm:paseo-quick-reply@<version>
 ```
 
 从 GitHub 或本地目录安装：
@@ -105,7 +108,8 @@ paseo plugin install /path/to/paseo-quick-reply
 
 - 本地重载：`paseo plugin reload quick-reply`（`paseo plugin add` 与 `install` 等价）
 - 依赖要求：Paseo `>= 0.23.2`，且所用 Agent Provider 支持 `appendSystemPrompt`
-- 验证命令：`npm install && npm run check`
+- 验证命令：`npm install && npm run check`（含类型检查、单元测试与打包/规范校验）
+- 变更日志：[CHANGELOG.md](CHANGELOG.md)
 
 ## License
 

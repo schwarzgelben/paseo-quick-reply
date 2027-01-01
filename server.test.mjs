@@ -5,17 +5,26 @@ import { suggestionsDismissRpc, suggestionsWatchSub } from "./shared/contracts.t
 import { GENUI_COORDINATION_INSTRUCTION, SYSTEM_INSTRUCTION } from "./shared/extract.ts";
 import { GENUI_BLOCK_KIND, GENUI_PROMPT_MARKER, GENUI_RENDER_TOOL } from "./shared/genui.ts";
 
-function createHarness({ initialEnabled = true } = {}) {
+function createHarness({
+  initialEnabled = true,
+  initialPrefs = {},
+} = {}) {
   const hooks = new Map();
   const handlers = new Map();
   let settingsListener = null;
-  let currentEnabled = initialEnabled;
+  let currentPrefs = {
+    enabled: initialEnabled,
+    showStatusDot: true,
+    genUiAutoYield: true,
+    genUiFollowUpsFallback: true,
+    ...initialPrefs,
+  };
 
   const server = {
     registerSettings() {
       return {
         async read() {
-          return { status: "ready", values: { enabled: currentEnabled } };
+          return { status: "ready", values: { ...currentPrefs } };
         },
         subscribe(fn) {
           settingsListener = fn;
@@ -41,8 +50,12 @@ function createHarness({ initialEnabled = true } = {}) {
     hooks,
     handlers,
     setEnabled(next) {
-      currentEnabled = next;
-      settingsListener?.({ status: "ready", values: { enabled: next } });
+      currentPrefs = { ...currentPrefs, enabled: next };
+      settingsListener?.({ status: "ready", values: { ...currentPrefs } });
+    },
+    setPreferences(patch) {
+      currentPrefs = { ...currentPrefs, ...patch };
+      settingsListener?.({ status: "ready", values: { ...currentPrefs } });
     },
     cleanup,
   };
@@ -1232,5 +1245,232 @@ test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next
   assert.deepEqual(resubEvents.at(-1).items, []);
 
   unsub2();
+  await harness.cleanup();
+});
+
+test("recovers attached state from earlier next-replies in timeline tail after plugin reload", async () => {
+  const harness = createHarness();
+  const agentAttached = "agent-reload-attached";
+  const agentUnattached = "agent-reload-unattached";
+
+  const timelines = new Map([
+    [
+      agentAttached,
+      [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Run checks" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            text: "All checks passed.\n\n```next-replies\nCommit changes\n```\n",
+          },
+        },
+        { turnId: "t2", seqEnd: 3, item: { type: "user_message", text: "Thanks" } },
+        {
+          turnId: "t2",
+          seqEnd: 4,
+          item: {
+            type: "assistant_message",
+            text: "Done.",
+          },
+        },
+      ],
+    ],
+    [
+      agentUnattached,
+      [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hello" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            text: "Hi there.",
+          },
+        },
+      ],
+    ],
+  ]);
+
+  const paseo = {
+    agents: {
+      ref(id) {
+        return {
+          refresh: async () => ({
+            agent: { id, status: "idle", background: false, labels: {} },
+          }),
+          timeline: {
+            refetch: async () => ({ entries: timelines.get(id) ?? [] }),
+          },
+        };
+      },
+    },
+  };
+
+  const attachedEvents = [];
+  const unsub1 = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId: agentAttached },
+    { paseo, push: (ev) => attachedEvents.push(ev) },
+  );
+  const unattachedEvents = [];
+  const unsub2 = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId: agentUnattached },
+    { paseo, push: (ev) => unattachedEvents.push(ev) },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(attachedEvents.at(-1).attached, true);
+  assert.deepEqual(attachedEvents.at(-1).items, []);
+  assert.equal(unattachedEvents.at(-1).attached, false);
+  assert.deepEqual(unattachedEvents.at(-1).items, []);
+
+  unsub1();
+  unsub2();
+  await harness.cleanup();
+});
+
+test("walks older timeline page to recover attached state across long tool-call turns", async () => {
+  const harness = createHarness();
+  const agentId = "agent-long-tool-chain";
+  const calls = [];
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          refresh: async () => ({
+            agent: { id: agentId, status: "idle", background: false, labels: {} },
+          }),
+          timeline: {
+            refetch: async (opts) => {
+              calls.push(opts);
+              if (opts.direction === "tail") {
+                return {
+                  entries: [
+                    { turnId: "t2", seqEnd: 40, item: { type: "tool_call", name: "run_command" } },
+                    { turnId: "t2", seqEnd: 41, item: { type: "assistant_message", text: "Done." } },
+                  ],
+                  hasOlder: true,
+                  startCursor: 11,
+                };
+              }
+              return {
+                entries: [
+                  { turnId: "t1", seqEnd: 9, item: { type: "user_message", text: "Check" } },
+                  {
+                    turnId: "t1",
+                    seqEnd: 10,
+                    item: {
+                      type: "assistant_message",
+                      text: "Checked.\n\n```next-replies\nShip fix\n```\n",
+                    },
+                  },
+                ],
+                hasOlder: false,
+                startCursor: null,
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const events = [];
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].direction, "tail");
+  assert.equal(calls[1].direction, "before");
+  assert.equal(calls[1].cursor, 11);
+  assert.equal(events.at(-1).attached, true);
+  assert.deepEqual(events.at(-1).items, []);
+
+  unsub();
+  await harness.cleanup();
+});
+
+test("honors showStatusDot, genUiAutoYield, and genUiFollowUpsFallback preference toggles", async () => {
+  const harness = createHarness();
+  const agentId = "agent-prefs";
+  let entries = [
+    { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Configure" } },
+    {
+      turnId: "t1",
+      seqEnd: 2,
+      item: {
+        type: "assistant_message",
+        text: [
+          "Configure below.",
+          "```ui",
+          'Card("Form", [Form([Input($x, label: "X")])])',
+          "```",
+          "```next-replies",
+          "Keep showing when yield is off",
+          "```",
+        ].join("\n"),
+      },
+    },
+  ];
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          refresh: async () => ({
+            agent: { id: agentId, status: "idle", background: false, labels: {} },
+          }),
+          timeline: {
+            refetch: async () => ({ entries }),
+          },
+        };
+      },
+    },
+  };
+
+  const events = [];
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(events.at(-1).showStatusDot, true);
+  assert.deepEqual(events.at(-1).items, []);
+
+  // Turning off status dot updates subscribers immediately.
+  harness.setPreferences({ showStatusDot: false });
+  assert.equal(events.at(-1).showStatusDot, false);
+
+  // Turning off genUiAutoYield refreshes idle subscribers and exposes next-replies.
+  harness.setPreferences({ genUiAutoYield: false });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events.at(-1).items, ["Keep showing when yield is off"]);
+
+  // Turning off genUiFollowUpsFallback skips FollowUps-only extraction.
+  entries = [
+    { turnId: "t2", seqEnd: 3, item: { type: "user_message", text: "Summary" } },
+    {
+      turnId: "t2",
+      seqEnd: 4,
+      item: {
+        type: "assistant_message",
+        text: '```ui\nCard("Done", [Text("OK"), FollowUps(["Follow up A"])])\n```',
+      },
+    },
+  ];
+  harness.setPreferences({ genUiFollowUpsFallback: false });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events.at(-1).items, []);
+
+  harness.setPreferences({ genUiFollowUpsFallback: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(events.at(-1).items, ["Follow up A"]);
+
+  unsub();
   await harness.cleanup();
 });

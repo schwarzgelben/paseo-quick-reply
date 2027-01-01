@@ -12,8 +12,18 @@ import {
   quickReplySettings,
   suggestionsDismissRpc,
   suggestionsWatchSub,
+  type QuickReplyPreferences,
   type SuggestionsState,
 } from "./shared/contracts.ts";
+
+const TAIL_PAGE_LIMIT = 30;
+const ATTACHED_LOOKBACK_PAGE_LIMIT = 40;
+const MAX_ATTACHED_LOOKBACK_PAGES = 2;
+
+interface ResolveTurnOptions {
+  genUiAutoYield: boolean;
+  genUiFollowUpsFallback: boolean;
+}
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type PushFn = (event: SuggestionsState) => void | Promise<void>;
@@ -74,9 +84,24 @@ function pickAssistantFromSlice(
   return { turnKey: key, text: assistant.item.text };
 }
 
+function hasAttachedSignalInEntries(entries: readonly TimelineEntry[]): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const item = entries[i]!.item;
+    if (
+      item.type === "assistant_message" &&
+      typeof item.text === "string" &&
+      extractReplies(item.text).length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveTurnSuggestions(
   entries: readonly TimelineEntry[],
   turnId: string | null,
+  options: ResolveTurnOptions = { genUiAutoYield: true, genUiFollowUpsFallback: true },
 ): { turnKey: string; items: string[]; attachedSignal: boolean } {
   const lastUserIdx = findLastUserIndex(entries, entries.length);
   const latestRawSlice = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
@@ -85,7 +110,7 @@ function resolveTurnSuggestions(
   const latestItems = latestAssistant ? extractReplies(latestAssistant.text) : [];
   const latestUiSpecs = collectUiSpecsFromSlice(latestSlice);
 
-  if (hasInteractiveGenUi(latestUiSpecs)) {
+  if (options.genUiAutoYield && hasInteractiveGenUi(latestUiSpecs)) {
     return {
       turnKey: latestAssistant?.turnKey ?? "",
       items: [],
@@ -101,17 +126,19 @@ function resolveTurnSuggestions(
     };
   }
 
-  const latestFollowUps = extractGenUiFollowUps(latestUiSpecs);
-  if (latestFollowUps.length > 0) {
-    return {
-      turnKey:
-        latestAssistant?.turnKey ||
-        pickLatestGenUiBlockKey(latestSlice, turnId) ||
-        turnId ||
-        "0",
-      items: latestFollowUps,
-      attachedSignal: false,
-    };
+  if (options.genUiFollowUpsFallback) {
+    const latestFollowUps = extractGenUiFollowUps(latestUiSpecs);
+    if (latestFollowUps.length > 0) {
+      return {
+        turnKey:
+          latestAssistant?.turnKey ||
+          pickLatestGenUiBlockKey(latestSlice, turnId) ||
+          turnId ||
+          "0",
+        items: latestFollowUps,
+        attachedSignal: false,
+      };
+    }
   }
 
   // GenUI's autoRepair sends a `[genui]` user prompt asking for corrected ```ui blocks only.
@@ -130,7 +157,7 @@ function resolveTurnSuggestions(
         includeAssistantFences: latestUiSpecs.length === 0,
         includePluginBlocks: true,
       });
-      if (hasInteractiveGenUi(prevUiSpecs)) {
+      if (options.genUiAutoYield && hasInteractiveGenUi(prevUiSpecs)) {
         return { turnKey: "", items: [], attachedSignal: false };
       }
       const prevAssistant = pickAssistantFromSlice(prevSlice, null);
@@ -144,13 +171,15 @@ function resolveTurnSuggestions(
           };
         }
       }
-      const prevFollowUps = extractGenUiFollowUps(prevUiSpecs);
-      if (prevFollowUps.length > 0) {
-        return {
-          turnKey: prevAssistant?.turnKey || pickLatestGenUiBlockKey(prevSlice, null) || "0",
-          items: prevFollowUps,
-          attachedSignal: false,
-        };
+      if (options.genUiFollowUpsFallback) {
+        const prevFollowUps = extractGenUiFollowUps(prevUiSpecs);
+        if (prevFollowUps.length > 0) {
+          return {
+            turnKey: prevAssistant?.turnKey || pickLatestGenUiBlockKey(prevSlice, null) || "0",
+            items: prevFollowUps,
+            attachedSignal: false,
+          };
+        }
       }
       break;
     }
@@ -165,7 +194,12 @@ function resolveTurnSuggestions(
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(quickReplySettings);
-  let enabled = true;
+  let prefs: QuickReplyPreferences = {
+    enabled: true,
+    showStatusDot: true,
+    genUiAutoYield: true,
+    genUiFollowUpsFallback: true,
+  };
   let globalEpoch = 0;
   let nextRefreshToken = 0;
 
@@ -176,6 +210,7 @@ export default function contribute(server: PluginServerContext) {
   const refreshTokens = new Map<string, number>();
   const inFlightRefreshes = new Map<string, { token: number; epoch: number }>();
   const subscribers = new Map<string, Set<PushFn>>();
+  const subscriberPaseo = new Map<string, PaseoApi>();
 
   const invalidateAgent = (agentId: string): number => {
     const token = ++nextRefreshToken;
@@ -184,7 +219,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const isTokenCurrent = (agentId: string, token: number, epoch: number): boolean =>
-    enabled &&
+    prefs.enabled &&
     epoch === globalEpoch &&
     refreshTokens.get(agentId) === token &&
     !excludedAgents.has(agentId);
@@ -198,15 +233,16 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const buildPayload = (agentId: string): SuggestionsState => {
-    const current = enabled
+    const current = prefs.enabled
       ? (store.get(agentId) ?? { turnKey: "", items: [] })
       : { turnKey: "", items: [] };
     return {
       agentId,
       turnKey: current.turnKey,
       items: current.items,
-      attached: enabled && attachedAgents.has(agentId) && !excludedAgents.has(agentId),
-      enabled,
+      attached: prefs.enabled && attachedAgents.has(agentId) && !excludedAgents.has(agentId),
+      enabled: prefs.enabled,
+      showStatusDot: prefs.showStatusDot,
     };
   };
 
@@ -266,7 +302,7 @@ export default function contribute(server: PluginServerContext) {
       skipEligibilityCheck?: boolean;
     },
   ) => {
-    if (!enabled || excludedAgents.has(agentId)) {
+    if (!prefs.enabled || excludedAgents.has(agentId)) {
       setSuggestions(agentId, null);
       return;
     }
@@ -284,23 +320,51 @@ export default function contribute(server: PluginServerContext) {
 
       const page = await paseo.agents.ref(agentId).timeline.refetch({
         direction: "tail",
-        limit: 20,
+        limit: TAIL_PAGE_LIMIT,
       });
       if (!isTokenCurrent(agentId, token, epoch)) return;
       if (page.error || !Array.isArray(page.entries)) return;
-      const resolved = resolveTurnSuggestions(page.entries as readonly TimelineEntry[], turnId);
-      if (resolved.attachedSignal) {
+      const entries = page.entries as readonly TimelineEntry[];
+      const resolved = resolveTurnSuggestions(entries, turnId, {
+        genUiAutoYield: prefs.genUiAutoYield,
+        genUiFollowUpsFallback: prefs.genUiFollowUpsFallback,
+      });
+      let foundAttached = resolved.attachedSignal || hasAttachedSignalInEntries(entries);
+      if (foundAttached) {
         markAttached(agentId);
       }
       if (resolved.items.length === 0) {
         setSuggestions(agentId, null);
-        return;
-      }
-      if (dismissedKeys.get(agentId) === resolved.turnKey) {
+      } else if (dismissedKeys.get(agentId) === resolved.turnKey) {
         setSuggestions(agentId, null);
-        return;
+      } else {
+        setSuggestions(agentId, { turnKey: resolved.turnKey, items: resolved.items });
       }
-      setSuggestions(agentId, { turnKey: resolved.turnKey, items: resolved.items });
+
+      // If a long tool-call turn pushed earlier next-replies beyond the tail window,
+      // walk back at most a couple of older pages to recover attached status after reload.
+      if (!foundAttached && !attachedAgents.has(agentId)) {
+        let hasOlder = Boolean(page.hasOlder);
+        let cursor = page.startCursor ?? null;
+        for (let step = 0; step < MAX_ATTACHED_LOOKBACK_PAGES && hasOlder && cursor != null; step++) {
+          const older = await paseo.agents.ref(agentId).timeline.refetch({
+            direction: "before",
+            cursor,
+            limit: ATTACHED_LOOKBACK_PAGE_LIMIT,
+          });
+          if (!isTokenCurrent(agentId, token, epoch)) return;
+          if (older.error || !Array.isArray(older.entries) || older.entries.length === 0) break;
+          if (hasAttachedSignalInEntries(older.entries as readonly TimelineEntry[])) {
+            markAttached(agentId);
+            foundAttached = true;
+            break;
+          }
+          hasOlder = Boolean(older.hasOlder);
+          const nextCursor = older.startCursor ?? null;
+          if (nextCursor === cursor) break;
+          cursor = nextCursor;
+        }
+      }
     } catch {
       // Ignore transient timeline fetch errors.
     } finally {
@@ -310,30 +374,62 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
-  void settings.read().then((state) => {
-    if (state.status === "ready") {
-      const prev = enabled;
-      enabled = state.values.enabled;
-      if (prev !== enabled) {
-        if (!enabled) {
-          globalEpoch += 1;
-          store.clear();
-        }
+  const applyPreferences = (raw: Partial<QuickReplyPreferences>) => {
+    const next: QuickReplyPreferences = {
+      enabled: raw.enabled ?? true,
+      showStatusDot: raw.showStatusDot ?? true,
+      genUiAutoYield: raw.genUiAutoYield ?? true,
+      genUiFollowUpsFallback: raw.genUiFollowUpsFallback ?? true,
+    };
+    const prev = prefs;
+    prefs = next;
+    const enabledChanged = prev.enabled !== next.enabled;
+    const dotChanged = prev.showStatusDot !== next.showStatusDot;
+    const resolveBehaviorChanged =
+      prev.genUiAutoYield !== next.genUiAutoYield ||
+      prev.genUiFollowUpsFallback !== next.genUiFollowUpsFallback;
+
+    if (!next.enabled) {
+      if (enabledChanged) {
+        globalEpoch += 1;
+        store.clear();
+      }
+      if (enabledChanged || dotChanged) {
         for (const agentId of subscribers.keys()) broadcast(agentId);
       }
+      return;
+    }
+
+    if (enabledChanged || dotChanged) {
+      for (const agentId of subscribers.keys()) broadcast(agentId);
+    }
+
+    if (resolveBehaviorChanged || enabledChanged) {
+      for (const [agentId, paseo] of subscriberPaseo.entries()) {
+        if (excludedAgents.has(agentId)) continue;
+        void paseo.agents
+          .ref(agentId)
+          .refresh()
+          .then((snapshot) => {
+            if (!prefs.enabled || excludedAgents.has(agentId)) return;
+            if (snapshot?.agent?.status === "idle") {
+              void refreshFromTimeline(paseo, agentId, null, { skipEligibilityCheck: true });
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  };
+
+  void settings.read().then((state) => {
+    if (state.status === "ready") {
+      applyPreferences(state.values);
     }
   });
 
   const unsubSettings = settings.subscribe((state) => {
     if (state.status !== "ready") return;
-    enabled = state.values.enabled;
-    if (!enabled) {
-      globalEpoch += 1;
-      store.clear();
-    }
-    for (const agentId of subscribers.keys()) {
-      broadcast(agentId);
-    }
+    applyPreferences(state.values);
   });
 
   server.handle(suggestionsWatchSub, async ({ agentId }, ctx) => {
@@ -343,10 +439,11 @@ export default function contribute(server: PluginServerContext) {
       subscribers.set(agentId, subs);
     }
     subs.add(ctx.push);
+    subscriberPaseo.set(agentId, ctx.paseo);
 
     await ctx.push(buildPayload(agentId));
     if (
-      enabled &&
+      prefs.enabled &&
       !store.has(agentId) &&
       !excludedAgents.has(agentId) &&
       !hasActiveRefresh(agentId)
@@ -356,7 +453,7 @@ export default function contribute(server: PluginServerContext) {
       const observedEpoch = globalEpoch;
       const snapshot = await ctx.paseo.agents.ref(agentId).refresh().catch(() => null);
       const stillValid =
-        enabled &&
+        prefs.enabled &&
         observedEpoch === globalEpoch &&
         refreshTokens.get(agentId) === observedToken &&
         !store.has(agentId) &&
@@ -381,7 +478,10 @@ export default function contribute(server: PluginServerContext) {
       const current = subscribers.get(agentId);
       if (!current) return;
       current.delete(ctx.push);
-      if (current.size === 0) subscribers.delete(agentId);
+      if (current.size === 0) {
+        subscribers.delete(agentId);
+        subscriberPaseo.delete(agentId);
+      }
     };
   });
 
@@ -415,7 +515,7 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
       excludedAgents.delete(request.agentId);
-      if (!enabled) return;
+      if (!prefs.enabled) return;
       if (request.purpose !== "interactive") return;
       if (!request.capabilities.appendSystemPrompt) return;
 
@@ -463,5 +563,6 @@ export default function contribute(server: PluginServerContext) {
     refreshTokens.clear();
     inFlightRefreshes.clear();
     subscribers.clear();
+    subscriberPaseo.clear();
   };
 }
