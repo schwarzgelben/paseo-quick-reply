@@ -14,7 +14,13 @@ A zero-runtime-dependency [Paseo](https://paseo.sh) plugin that suggests 1-3 fol
 
 ## Installation
 
-From a Git repository:
+From npm:
+
+```sh
+paseo plugin install npm:paseo-quick-reply
+```
+
+From GitHub:
 
 ```sh
 paseo plugin install git:schwarzgelben/paseo-quick-reply

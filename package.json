@@ -2,9 +2,26 @@
   "name": "paseo-quick-reply",
   "version": "0.1.1",
   "description": "Suggest 1-3 follow-up replies above the composer after each turn with click-to-fill, Shift+click/long-press multi-select, and Tab cycling.",
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "quick-reply",
+    "suggestions"
+  ],
+  "author": "schwarzgelben",
   "license": "MIT",
-  "private": true,
+  "homepage": "https://github.com/schwarzgelben/paseo-quick-reply#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/schwarzgelben/paseo-quick-reply.git"
+  },
+  "bugs": {
+    "url": "https://github.com/schwarzgelben/paseo-quick-reply/issues"
+  },
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
