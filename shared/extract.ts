@@ -4,10 +4,7 @@ export const MAX_SUGGESTION_LEN = 120;
 export const PROMPT_TAG = "[paseo-quick-reply]";
 
 export const SYSTEM_INSTRUCTION = `${PROMPT_TAG}
-When finishing a user-facing reply where concrete next user messages are helpful, end your reply with a fenced code block using language \`${FENCE_LANG}\` containing 1 to 3 short candidate user messages the user might send next:
-- One candidate per line, matching the user's language and concise tone.
-- Plain text only: no numbering, bullets, quotes, markdown, or secrets.
-- Omit the block entirely when no clear next step or reply exists.`;
+End final replies with a \`${FENCE_LANG}\` fenced block of 1-3 brief, actionable next user prompts (one plain line each, user's language, no markdown/secrets). Skip on simple acknowledgments or when no concrete next step exists.`;
 
 const SECRET_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[A-Za-z0-9-]{16,})\b)/i;
