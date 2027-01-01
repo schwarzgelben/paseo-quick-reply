@@ -51,6 +51,7 @@ import {
 const ACTION_CYCLE_REPLY = "cycle-reply";
 const SCOPE_SUGGESTIONS = "suggestions";
 const DRAFT_SYNC_GRACE_MS = 400;
+const LONG_PRESS_DELAY_MS = 320;
 
 const messages = defineTranslations({
   resources: {
@@ -62,7 +63,7 @@ const messages = defineTranslations({
       settingsTitle: "Quick Reply",
       settingsEnabledLabel: "Enable quick reply suggestions",
       settingsEnabledHint:
-        "Show 1-3 reply suggestions above the composer after each turn. Click to switch, Shift+click to multi-select, or press Tab to cycle (applies to newly opened sessions).",
+        "Show 1-3 reply suggestions above the composer after each turn. Click to switch, Shift+click or long-press to multi-select, or press Tab to cycle (applies to newly opened sessions).",
       settingsUnavailable: "Quick Reply settings unavailable.",
     },
     "zh-CN": {
@@ -73,7 +74,7 @@ const messages = defineTranslations({
       settingsTitle: "快捷回复",
       settingsEnabledLabel: "启用快捷回复建议",
       settingsEnabledHint:
-        "回合结束后在输入框上方提供 1–3 条候选回复，支持单击切换、Shift+单击多选拼接与 Tab 循环填入（仅对开启后新创建或重开的会话生效）。",
+        "回合结束后在输入框上方提供 1–3 条候选回复，支持单击切换、Shift+单击或长按多选拼接与 Tab 循环填入（仅对开启后新创建或重开的会话生效）。",
       settingsUnavailable: "快捷回复设置暂不可用。",
     },
   },
@@ -412,14 +413,9 @@ function QuickReplyFooter({
     [clearReconcileTimer, composer, scheduleReconcile, state.items, updateOptimistic],
   );
 
-  const handleChipPress = useCallback(
-    (text: string, event: GestureResponderEvent) => {
+  const toggleCandidate = useCallback(
+    (text: string) => {
       if (!composer) return;
-      const multi = isShiftPressEvent(event, shiftHeldRef.current);
-      if (!multi) {
-        applySelection([text]);
-        return;
-      }
       const optimistic = optimisticSelectionRef.current;
       const currentSelected =
         optimistic !== null
@@ -428,6 +424,18 @@ function QuickReplyFooter({
       applySelection(toggleSelectedItem(currentSelected, text, state.items));
     },
     [applySelection, composer, state.items],
+  );
+
+  const handleChipPress = useCallback(
+    (text: string, event: GestureResponderEvent) => {
+      if (!composer) return;
+      if (isShiftPressEvent(event, shiftHeldRef.current)) {
+        toggleCandidate(text);
+        return;
+      }
+      applySelection([text]);
+    },
+    [applySelection, composer, toggleCandidate],
   );
 
   const suggestionsScope = useActionScope(SCOPE_SUGGESTIONS, {
@@ -521,6 +529,8 @@ function QuickReplyFooter({
           return (
             <Pressable
               key={`${state.turnKey}:${idx}`}
+              delayLongPress={LONG_PRESS_DELAY_MS}
+              onLongPress={() => toggleCandidate(text)}
               onPress={(event) => handleChipPress(text, event)}
               accessibilityRole="button"
               accessibilityState={{ selected: isSelected }}
