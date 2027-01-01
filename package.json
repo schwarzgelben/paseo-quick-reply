@@ -1,0 +1,31 @@
+{
+  "name": "paseo-quick-reply",
+  "version": "0.1.0",
+  "description": "Suggest 1-3 follow-up replies above the composer after each turn with click-to-fill, Shift+click multi-select, and Tab cycling.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
+    "assets/",
+    "index.client.tsx",
+    "index.server.ts",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test extract.test.mjs selection.test.mjs server.test.mjs",
+    "check": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.23.2",
+    "@types/node": "^20.9.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

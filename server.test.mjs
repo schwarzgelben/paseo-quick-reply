@@ -1,0 +1,742 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import contribute from "./index.server.ts";
+import { suggestionsDismissRpc, suggestionsWatchSub } from "./shared/contracts.ts";
+
+function createHarness({ initialEnabled = true } = {}) {
+  const hooks = new Map();
+  const handlers = new Map();
+  let settingsListener = null;
+  let currentEnabled = initialEnabled;
+
+  const server = {
+    registerSettings() {
+      return {
+        async read() {
+          return { status: "ready", values: { enabled: currentEnabled } };
+        },
+        subscribe(fn) {
+          settingsListener = fn;
+          return () => {
+            settingsListener = null;
+          };
+        },
+      };
+    },
+    handle(contract, fn) {
+      handlers.set(contract.name, fn);
+      return () => handlers.delete(contract.name);
+    },
+    addHook(name, fn) {
+      hooks.set(name, fn);
+      return () => hooks.delete(name);
+    },
+  };
+
+  const cleanup = contribute(server);
+
+  return {
+    hooks,
+    handlers,
+    setEnabled(next) {
+      currentEnabled = next;
+      settingsListener?.({ status: "ready", values: { enabled: next } });
+    },
+    cleanup,
+  };
+}
+
+function createDeferred() {
+  let resolve;
+  const promise = new Promise((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+test("in-flight timeline refetch does not overwrite a newer turn", async () => {
+  const harness = createHarness();
+  const agentId = "agent-turn-race";
+  const events = [];
+  const refetchStarted = createDeferred();
+  const deferredFetch = createDeferred();
+  let refetchCount = 0;
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
+          },
+          timeline: {
+            refetch() {
+              refetchCount += 1;
+              refetchStarted.resolve();
+              return deferredFetch.promise;
+            },
+          },
+        };
+      },
+    },
+  };
+
+  await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId,
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+    },
+  });
+
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+
+  const turnAfterPromise = harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "turn-1",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+
+  // Wait until timeline.refetch is actually in flight before starting turn-2.
+  await refetchStarted.promise;
+  assert.equal(refetchCount, 1);
+
+  await harness.hooks.get("agent.turn.before")({
+    agent: { id: agentId, background: false, parentAgentId: null },
+    turnId: "turn-2",
+  });
+
+  deferredFetch.resolve({
+    entries: [
+      {
+        turnId: "turn-1",
+        seqEnd: 10,
+        item: {
+          type: "assistant_message",
+          text: "Done.\n\n```next-replies\nOld suggestion\n```",
+        },
+      },
+    ],
+  });
+  await turnAfterPromise;
+
+  assert.deepEqual(events.at(-1).items, []);
+  unsub();
+  await harness.cleanup();
+});
+
+test("pre-close in-flight refetch cannot overwrite a reopened session with the same agentId", async () => {
+  const harness = createHarness();
+  const agentId = "agent-reopen-race";
+  const events = [];
+  const firstStarted = createDeferred();
+  const firstFetch = createDeferred();
+  const secondFetch = createDeferred();
+  let fetchIndex = 0;
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
+          },
+          timeline: {
+            refetch() {
+              fetchIndex += 1;
+              if (fetchIndex === 1) {
+                firstStarted.resolve();
+                return firstFetch.promise;
+              }
+              return secondFetch.promise;
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const openSession = () =>
+    harness.hooks.get("agent.open.before")({
+      request: {
+        agentId,
+        purpose: "interactive",
+        background: false,
+        labels: {},
+        capabilities: { appendSystemPrompt: true },
+        appendSystemPrompt: [],
+      },
+    });
+
+  await openSession();
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+
+  const firstTurn = harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "old-turn",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  await firstStarted.promise;
+
+  // Close and reopen the same agentId while the first refetch is still in flight.
+  await harness.hooks.get("agent.close.after")({
+    agent: { id: agentId, background: false, parentAgentId: null },
+  });
+  await openSession();
+
+  const secondTurn = harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "new-turn",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+
+  secondFetch.resolve({
+    entries: [
+      {
+        turnId: "new-turn",
+        seqEnd: 20,
+        item: {
+          type: "assistant_message",
+          text: "New.\n\n```next-replies\nFresh suggestion\n```",
+        },
+      },
+    ],
+  });
+  await secondTurn;
+
+  // Now the pre-close fetch resolves late: it must not overwrite Fresh suggestion.
+  firstFetch.resolve({
+    entries: [
+      {
+        turnId: "old-turn",
+        seqEnd: 10,
+        item: {
+          type: "assistant_message",
+          text: "Old.\n\n```next-replies\nStale pre-close suggestion\n```",
+        },
+      },
+    ],
+  });
+  await firstTurn;
+
+  assert.equal(fetchIndex, 2);
+  assert.deepEqual(events.at(-1).items, ["Fresh suggestion"]);
+  unsub();
+  await harness.cleanup();
+});
+
+test("stale dismiss from previous turn does not cancel a newer turn refetch", async () => {
+  const harness = createHarness();
+  const agentId = "agent-dismiss-race";
+  const events = [];
+  const refetchStarted = createDeferred();
+  const deferredFetch = createDeferred();
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
+          },
+          timeline: {
+            refetch() {
+              refetchStarted.resolve();
+              return deferredFetch.promise;
+            },
+          },
+        };
+      },
+    },
+  };
+
+  await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId,
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+    },
+  });
+
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+
+  const turn2 = harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "turn-2",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  await refetchStarted.promise;
+
+  // Late dismiss targeting turn-1 arrives while turn-2 is fetching.
+  const dismissed = harness.handlers.get(suggestionsDismissRpc.name)({
+    agentId,
+    turnKey: "turn-1",
+  });
+  assert.equal(dismissed, false);
+
+  deferredFetch.resolve({
+    entries: [
+      {
+        turnId: "turn-2",
+        seqEnd: 25,
+        item: {
+          type: "assistant_message",
+          text: "Ready.\n\n```next-replies\nTurn 2 option\n```",
+        },
+      },
+    ],
+  });
+  await turn2;
+
+  assert.deepEqual(events.at(-1).items, ["Turn 2 option"]);
+  unsub();
+  await harness.cleanup();
+});
+
+test("watch refresh racing with turn.before does not fetch stale idle suggestions", async () => {
+  const harness = createHarness();
+  const agentId = "agent-watch-race";
+  const refreshStarted = createDeferred();
+  const deferredRefresh = createDeferred();
+  let refetchCalled = 0;
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          refresh() {
+            refreshStarted.resolve();
+            return deferredRefresh.promise;
+          },
+          timeline: {
+            async refetch() {
+              refetchCalled += 1;
+              return { entries: [] };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const watchPromise = harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push() {} },
+  );
+  await refreshStarted.promise;
+
+  await harness.hooks.get("agent.turn.before")({
+    agent: { id: agentId, background: false, parentAgentId: null },
+    turnId: "turn-new",
+  });
+
+  deferredRefresh.resolve({
+    agent: { id: agentId, background: false, status: "idle", labels: {} },
+  });
+  const unsub = await watchPromise;
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(refetchCalled, 0);
+  unsub();
+  await harness.cleanup();
+});
+
+test("new subscriber arriving during an in-flight turn.after does not cancel it even when refresh reports idle", async () => {
+  const harness = createHarness();
+  const agentId = "agent-watch-during-turn-after";
+  const events = [];
+  const refetchStarted = createDeferred();
+  const deferredFetch = createDeferred();
+  let refetchCount = 0;
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
+          },
+          timeline: {
+            refetch() {
+              refetchCount += 1;
+              if (refetchCount === 1) {
+                refetchStarted.resolve();
+                return deferredFetch.promise;
+              }
+              return Promise.resolve({ error: true });
+            },
+          },
+        };
+      },
+    },
+  };
+
+  await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId,
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+    },
+  });
+
+  const turnAfter = harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "turn-live",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  await refetchStarted.promise;
+
+  // Subscriber attaches mid-fetch; refresh() returns idle and must not start a competing refetch.
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+
+  deferredFetch.resolve({
+    entries: [
+      {
+        turnId: "turn-live",
+        seqEnd: 33,
+        item: {
+          type: "assistant_message",
+          text: "Done.\n\n```next-replies\nContinue\n```",
+        },
+      },
+    ],
+  });
+  await turnAfter;
+
+  assert.equal(refetchCount, 1);
+  assert.deepEqual(events.at(-1).items, ["Continue"]);
+  unsub();
+  await harness.cleanup();
+});
+
+test("first watch refresh racing with close.after does not fetch or restore suggestions", async () => {
+  const harness = createHarness();
+  const agentId = "agent-first-watch-close-race";
+  const events = [];
+  const refreshStarted = createDeferred();
+  const deferredRefresh = createDeferred();
+  let refetchCalled = 0;
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          refresh() {
+            refreshStarted.resolve();
+            return deferredRefresh.promise;
+          },
+          timeline: {
+            async refetch() {
+              refetchCalled += 1;
+              return {
+                entries: [
+                  {
+                    turnId: "closed-turn",
+                    seqEnd: 5,
+                    item: {
+                      type: "assistant_message",
+                      text: "Old.\n\n```next-replies\nZombie suggestion\n```",
+                    },
+                  },
+                ],
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const watchPromise = harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+  await refreshStarted.promise;
+
+  await harness.hooks.get("agent.close.after")({
+    agent: { id: agentId, background: false, parentAgentId: null },
+  });
+
+  deferredRefresh.resolve({
+    agent: { id: agentId, background: false, status: "idle", labels: {} },
+  });
+  const unsub = await watchPromise;
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(refetchCalled, 0);
+  assert.deepEqual(events.at(-1).items, []);
+  unsub();
+  await harness.cleanup();
+});
+
+test("invalidated in-flight refresh does not block subsequent watch recovery after cancel or toggle", async () => {
+  for (const mode of ["cancel", "toggle"]) {
+    const harness = createHarness();
+    const agentId = `agent-${mode}`;
+    const firstFetch = createDeferred();
+    const firstStarted = createDeferred();
+    const secondDone = createDeferred();
+    let refetchCalls = 0;
+
+    const paseo = {
+      agents: {
+        ref() {
+          return {
+            async refresh() {
+              return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
+            },
+            timeline: {
+              refetch() {
+                refetchCalls += 1;
+                if (refetchCalls === 1) {
+                  firstStarted.resolve();
+                  return firstFetch.promise;
+                }
+                secondDone.resolve();
+                return Promise.resolve({
+                  entries: [
+                    {
+                      turnId: "t-recover",
+                      seqEnd: 99,
+                      item: {
+                        type: "assistant_message",
+                        text: "Recovered.\n\n```next-replies\nRecovered option\n```",
+                      },
+                    },
+                  ],
+                });
+              },
+            },
+          };
+        },
+      },
+    };
+
+    const watch = harness.handlers.get(suggestionsWatchSub.name);
+    const unsub1 = await watch({ agentId }, { paseo, push() {} });
+    await firstStarted.promise;
+    unsub1();
+
+    if (mode === "cancel") {
+      await harness.hooks.get("agent.turn.before")({
+        agent: { id: agentId, background: false, parentAgentId: null },
+        turnId: "t-cancel",
+      });
+      await harness.hooks.get("agent.turn.after")(
+        {
+          agent: { id: agentId, background: false, parentAgentId: null },
+          turnId: "t-cancel",
+          outcome: { kind: "canceled", reason: "user" },
+        },
+        { paseo },
+      );
+      firstFetch.resolve({ entries: [] });
+      await Promise.resolve();
+    } else {
+      harness.setEnabled(false);
+      harness.setEnabled(true);
+    }
+
+    const events = [];
+    const unsub2 = await watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+    await secondDone.promise;
+    await new Promise((r) => setTimeout(r, 15));
+
+    firstFetch.resolve({ entries: [] });
+    assert.equal(refetchCalls, 2);
+    assert.deepEqual(events.at(-1).items, ["Recovered option"]);
+    unsub2();
+    await harness.cleanup();
+  }
+});
+
+test("dismissed suggestions stay dismissed across resubscribe even without messageId", async () => {
+  const harness = createHarness();
+  const agentId = "agent-2";
+  const timelineEntries = [
+    {
+      turnId: "turn-abc",
+      seqEnd: 42,
+      item: {
+        type: "assistant_message",
+        text: "Ready.\n\n```next-replies\nRun check\n```",
+      },
+    },
+  ];
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
+          },
+          timeline: {
+            async refetch() {
+              return { entries: timelineEntries };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId,
+      purpose: "interactive",
+      background: false,
+      labels: {},
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+    },
+  });
+
+  const firstEvents = [];
+  const watch = harness.handlers.get(suggestionsWatchSub.name);
+  const unsub1 = await watch(
+    { agentId },
+    { paseo, push: (ev) => firstEvents.push(ev) },
+  );
+
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "turn-abc",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+
+  const loaded = firstEvents.at(-1);
+  assert.deepEqual(loaded.items, ["Run check"]);
+  assert.equal(loaded.turnKey, "turn-abc");
+
+  const dismiss = harness.handlers.get(suggestionsDismissRpc.name);
+  assert.equal(dismiss({ agentId, turnKey: loaded.turnKey }), true);
+  unsub1();
+
+  // Resubscribe to idle session without turnId -> must produce same turnKey and stay dismissed.
+  const secondEvents = [];
+  const unsub2 = await watch(
+    { agentId },
+    { paseo, push: (ev) => secondEvents.push(ev) },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(secondEvents.at(-1).items, []);
+  unsub2();
+  await harness.cleanup();
+});
+
+test("skips paseo-bots delegated sessions across open, turn.after, and watch", async () => {
+  const harness = createHarness();
+  const agentId = "bot-delegated-1";
+  let refetchCalled = 0;
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          async refresh() {
+            return {
+              agent: {
+                id: agentId,
+                background: false,
+                status: "idle",
+                labels: { "paseo-bots.asked-by": "bot-leader" },
+              },
+            };
+          },
+          timeline: {
+            async refetch() {
+              refetchCalled += 1;
+              return {
+                entries: [
+                  {
+                    turnId: "t1",
+                    seqEnd: 1,
+                    item: {
+                      type: "assistant_message",
+                      text: "Reply\n\n```next-replies\nShould not appear\n```",
+                    },
+                  },
+                ],
+              };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  const openRes = await harness.hooks.get("agent.open.before")({
+    request: {
+      agentId,
+      purpose: "interactive",
+      background: false,
+      labels: { "paseo-bots.asked-by": "bot-leader" },
+      capabilities: { appendSystemPrompt: true },
+      appendSystemPrompt: [],
+    },
+  });
+  assert.equal(openRes, undefined);
+
+  await harness.hooks.get("agent.turn.after")(
+    {
+      agent: { id: agentId, background: false, parentAgentId: null },
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+
+  const events = [];
+  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+    { agentId },
+    { paseo, push: (ev) => events.push(ev) },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(refetchCalled, 0);
+  assert.equal(events.at(-1).attached, false);
+  assert.deepEqual(events.at(-1).items, []);
+  unsub();
+  await harness.cleanup();
+});

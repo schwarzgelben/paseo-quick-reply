@@ -1,0 +1,16 @@
+{
+  "id": "quick-reply",
+  "name": "Quick Reply",
+  "description": "Suggest 1-3 follow-up replies above the composer after each turn with click-to-fill, Shift+click multi-select, and Tab cycling.",
+  "icon": "assets/icon.png",
+  "media": ["assets/screenshot.png"],
+  "translations": {
+    "zh-CN": {
+      "name": "快捷回复",
+      "description": "每轮回复结束后在输入框上方提供 1–3 条候选回复，支持单击切换、Shift+单击多选拼接、Tab 循环填入与运行态绿点指示。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.23.2"
+  }
+}
