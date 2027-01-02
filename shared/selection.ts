@@ -1,18 +1,10 @@
-/**
- * Tracks composer text explicitly written by Quick Reply for the active turn so
- * user-typed drafts (even if a line matches a candidate or uses CRLF/blank lines)
- * are never guessed at, altered, or overwritten.
- */
+// Only explicit plugin writes can be replaced. A manually typed suffix may match a suggestion.
 export interface ManagedDraftState {
-  /** Verbatim user draft captured before Quick Reply appended candidates. */
   baseDraft: string;
-  /** Ordered candidates appended by Quick Reply for the active turn. */
   selected: string[];
-  /** Exact full composer prompt written by Quick Reply: composePrompt(baseDraft, selected). */
   writtenPrompt: string;
-  /** True while waiting for the host composer to echo `writtenPrompt` within the grace window. */
   pending: boolean;
-  /** Ordered FIFO queue of prompts written by Quick Reply awaiting host echoes in the grace window. */
+  /** Preserve write order, including repeated targets like A → B → A. */
   pendingEchoes: string[];
 }
 
@@ -22,11 +14,7 @@ interface EffectiveDraftState {
   isManaged: boolean;
 }
 
-/**
- * Combine a verbatim user draft with trailing selected quick-reply candidates.
- * Restoring `selected = []` returns `baseDraft` byte-for-byte without normalizing
- * CRLF, trailing spaces, or blank lines.
- */
+/** Deselecting everything must restore CRLF, trailing spaces and blank lines verbatim. */
 export function composePrompt(
   baseDraft: string,
   selected: readonly string[],
@@ -44,14 +32,7 @@ export function sanitizeSelectedItems(
   selected: readonly string[],
   items: readonly string[],
 ): string[] {
-  const seen = new Set<string>();
-  const valid: string[] = [];
-  for (const entry of selected) {
-    if (!items.includes(entry) || seen.has(entry)) continue;
-    seen.add(entry);
-    valid.push(entry);
-  }
-  return valid;
+  return [...new Set(selected)].filter((entry) => items.includes(entry));
 }
 
 /** Toggle one candidate in or out of a multi-selection while preserving click order. */
@@ -68,12 +49,6 @@ export function toggleSelectedItem(
   return [...valid, item];
 }
 
-/**
- * Resolve the active draft state from explicit plugin provenance.
- * Only treats trailing candidates as plugin-selected when the composer still holds
- * the exact text Quick Reply wrote (or a write is currently in flight). Any other
- * composer text is preserved verbatim as the user's `baseDraft`.
- */
 export function resolveEffectiveDraft(
   managed: ManagedDraftState | null,
   currentPrompt: string,
@@ -93,9 +68,6 @@ export function resolveEffectiveDraft(
   };
 }
 
-/**
- * Compute the next composer prompt and managed provenance after an explicit user click/Tab action.
- */
 export function applyDraftSelection(params: {
   currentManaged: ManagedDraftState | null;
   currentPrompt: string;
@@ -105,53 +77,21 @@ export function applyDraftSelection(params: {
   nextPrompt: string;
   managed: ManagedDraftState | null;
 } {
-  const effective = resolveEffectiveDraft(
-    params.currentManaged,
-    params.currentPrompt,
-    params.items,
-  );
-  const sanitized = sanitizeSelectedItems(params.nextSelected, params.items);
-  const nextPrompt = composePrompt(effective.baseDraft, sanitized);
+  const { currentManaged, currentPrompt, items, nextSelected } = params;
+  const { baseDraft } = resolveEffectiveDraft(currentManaged, currentPrompt, items);
+  const selected = sanitizeSelectedItems(nextSelected, items);
+  const nextPrompt = composePrompt(baseDraft, selected);
+  const pending = Boolean(currentManaged?.pending) || nextPrompt !== currentPrompt;
+  if (!pending && selected.length === 0) return { nextPrompt, managed: null };
 
-  const alreadySettled =
-    !params.currentManaged?.pending && nextPrompt === params.currentPrompt;
-  if (alreadySettled) {
-    return {
-      nextPrompt,
-      managed:
-        sanitized.length > 0
-          ? {
-              baseDraft: effective.baseDraft,
-              selected: sanitized,
-              writtenPrompt: nextPrompt,
-              pending: false,
-              pendingEchoes: [],
-            }
-          : null,
-    };
-  }
-
-  const pendingEchoes = params.currentManaged?.pending
-    ? [...params.currentManaged.pendingEchoes, nextPrompt]
-    : [nextPrompt];
-
+  const pendingEchoes = currentManaged?.pending ? [...currentManaged.pendingEchoes] : [];
+  if (pending) pendingEchoes.push(nextPrompt);
   return {
     nextPrompt,
-    managed: {
-      baseDraft: effective.baseDraft,
-      selected: sanitized,
-      writtenPrompt: nextPrompt,
-      pending: true,
-      pendingEchoes,
-    },
+    managed: { baseDraft, selected, writtenPrompt: nextPrompt, pending, pendingEchoes },
   };
 }
 
-/**
- * Reconcile managed draft provenance against an incoming composer prompt update.
- * Consumes ordered pending echoes across rapid writes (including repeated targets like A -> B -> A
- * and host-coalesced echoes) during the grace window, and immediately yields to manual user edits.
- */
 export function reconcileDraftOnPrompt(params: {
   managed: ManagedDraftState | null;
   prompt: string;
@@ -162,20 +102,14 @@ export function reconcileDraftOnPrompt(params: {
   keepWaiting: boolean;
 } {
   const { managed, prompt, items, withinGrace } = params;
-  if (managed === null) {
-    return { managed: null, keepWaiting: false };
-  }
-
-  if (managed.pending && withinGrace && managed.pendingEchoes.length > 0) {
+  if (managed?.pending && withinGrace) {
+    // The composer may coalesce writes. Consume through the first matching echo.
     const matchIdx = managed.pendingEchoes.indexOf(prompt);
-    if (matchIdx >= 0) {
-      const remainingEchoes = managed.pendingEchoes.slice(matchIdx + 1);
-      if (remainingEchoes.length > 0) {
-        return {
-          managed: { ...managed, pendingEchoes: remainingEchoes },
-          keepWaiting: true,
-        };
-      }
+    if (matchIdx >= 0 && matchIdx < managed.pendingEchoes.length - 1) {
+      return {
+        managed: { ...managed, pendingEchoes: managed.pendingEchoes.slice(matchIdx + 1) },
+        keepWaiting: true,
+      };
     }
   }
 
@@ -187,9 +121,6 @@ export function reconcileDraftOnPrompt(params: {
   return { managed: settled, keepWaiting: false };
 }
 
-/**
- * Finalize a pending managed draft once the reconciliation grace timer expires.
- */
 export function settleDraftAfterGrace(params: {
   managed: ManagedDraftState | null;
   currentPrompt: string;

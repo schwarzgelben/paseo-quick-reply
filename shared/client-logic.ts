@@ -14,13 +14,8 @@ export function shouldHideNextRepliesBlock({
   code,
 }: CodeBlockVisibilityInput): boolean {
   if (context !== "agent") return false;
-  if (phase === "complete") {
-    if (closed) {
-      return parseCandidateLines(code).length > 0;
-    }
-    return isHideableUnclosedBlock(code);
-  }
-  return true;
+  if (phase !== "complete") return true;
+  return closed ? parseCandidateLines(code).length > 0 : isHideableUnclosedBlock(code);
 }
 
 export function shouldShowTabShortcut({

@@ -1,13 +1,13 @@
 {
   "id": "quick-reply",
-  "name": "Quick Reply",
-  "description": "Suggest 1-3 follow-up replies above the composer after each turn with click-to-fill, Shift+click/long-press multi-select, and Tab cycling.",
+  "name": "Suggested Replies",
+  "description": "Get up to three suggested replies based on your conversation. Add one to your draft or combine several, then edit before sending.",
   "icon": "assets/icon.png",
   "media": ["assets/screenshot.png"],
   "translations": {
     "zh-CN": {
-      "name": "快捷回复",
-      "description": "每轮回复结束后在输入框上方提供 1–3 条候选回复，支持单击切换、Shift+单击或长按多选拼接、Tab 循环填入与运行态绿点指示。",
+      "name": "回复建议",
+      "description": "根据对话内容推荐最多 3 条回复。点击即可加入草稿，也可以组合多条，编辑后再发送。",
       "media": ["assets/screenshot-zh-CN.png"]
     }
   },

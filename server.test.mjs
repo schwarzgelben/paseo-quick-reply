@@ -1,8 +1,10 @@
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import assert from "node:assert/strict";
 import contribute from "./index.server.ts";
 import {
   MAX_TURN_KEY_LEN,
+  quickReplySettings,
   suggestionsDismissRpc,
   SuggestionsStateSchema,
   suggestionsWatchSub,
@@ -17,19 +19,12 @@ import {
 
 function createHarness({
   initialEnabled = true,
-  initialPrefs = {},
   readSettings = null,
 } = {}) {
   const hooks = new Map();
   const handlers = new Map();
   let settingsListener = null;
-  let currentPrefs = {
-    enabled: initialEnabled,
-    showStatusDot: true,
-    genUiAutoYield: true,
-    genUiFollowUpsFallback: true,
-    ...initialPrefs,
-  };
+  let currentPrefs = quickReplySettings.schema.parse({ enabled: initialEnabled });
 
   const server = {
     registerSettings() {
@@ -60,10 +55,30 @@ function createHarness({
 
   return {
     hooks,
-    handlers,
-    setEnabled(next) {
-      currentPrefs = { ...currentPrefs, enabled: next };
-      settingsListener?.({ status: "ready", values: { ...currentPrefs } });
+    watch: handlers.get(suggestionsWatchSub.name),
+    dismiss: handlers.get(suggestionsDismissRpc.name),
+    open(agentId, overrides) {
+      return hooks.get("agent.open.before")({
+        request: {
+          agentId,
+          purpose: "interactive",
+          background: false,
+          labels: {},
+          capabilities: { appendSystemPrompt: true },
+          appendSystemPrompt: [],
+          ...overrides,
+        },
+      });
+    },
+    completeTurn(agentId, turnId, paseo) {
+      return hooks.get("agent.turn.after")(
+        {
+          agent: { id: agentId, background: false, parentAgentId: null },
+          turnId,
+          outcome: { kind: "completed" },
+        },
+        { paseo },
+      );
     },
     setPreferences(patch) {
       currentPrefs = { ...currentPrefs, ...patch };
@@ -76,65 +91,32 @@ function createHarness({
   };
 }
 
-function createDeferred() {
-  let resolve;
-  const promise = new Promise((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
+function createPaseo({ refresh, refetch }) {
+  return { agents: { ref: () => ({ refresh, timeline: { refetch } }) } };
 }
 
 test("in-flight timeline refetch does not overwrite a newer turn", async () => {
   const harness = createHarness();
   const agentId = "agent-turn-race";
   const events = [];
-  const refetchStarted = createDeferred();
-  const deferredFetch = createDeferred();
+  const refetchStarted = Promise.withResolvers();
+  const deferredFetch = Promise.withResolvers();
   let refetchCount = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
-          },
-          timeline: {
-            refetch() {
-              refetchCount += 1;
-              refetchStarted.resolve();
-              return deferredFetch.promise;
-            },
-          },
-        };
-      },
-    },
-  };
-
-  await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId,
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "running", background: false, labels: {} } }),
+    refetch() {
+      refetchCount += 1;
+      refetchStarted.resolve();
+      return deferredFetch.promise;
     },
   });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  await harness.open(agentId);
 
-  const turnAfterPromise = harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "turn-1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+
+  const turnAfterPromise = harness.completeTurn(agentId, "turn-1", paseo);
 
   // Wait until timeline.refetch is actually in flight before starting turn-2.
   await refetchStarted.promise;
@@ -168,75 +150,37 @@ test("pre-close in-flight refetch cannot overwrite a reopened session with the s
   const harness = createHarness();
   const agentId = "agent-reopen-race";
   const events = [];
-  const firstStarted = createDeferred();
-  const firstFetch = createDeferred();
-  const secondFetch = createDeferred();
+  const firstStarted = Promise.withResolvers();
+  const firstFetch = Promise.withResolvers();
+  const secondFetch = Promise.withResolvers();
   let fetchIndex = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
-          },
-          timeline: {
-            refetch() {
-              fetchIndex += 1;
-              if (fetchIndex === 1) {
-                firstStarted.resolve();
-                return firstFetch.promise;
-              }
-              return secondFetch.promise;
-            },
-          },
-        };
-      },
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "running", background: false, labels: {} } }),
+    refetch() {
+      fetchIndex += 1;
+      if (fetchIndex === 1) {
+        firstStarted.resolve();
+        return firstFetch.promise;
+      }
+      return secondFetch.promise;
     },
-  };
+  });
 
-  const openSession = () =>
-    harness.hooks.get("agent.open.before")({
-      request: {
-        agentId,
-        purpose: "interactive",
-        background: false,
-        labels: {},
-        capabilities: { appendSystemPrompt: true },
-        appendSystemPrompt: [],
-      },
-    });
 
-  await openSession();
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  await harness.open(agentId);
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
 
-  const firstTurn = harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "old-turn",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  const firstTurn = harness.completeTurn(agentId, "old-turn", paseo);
   await firstStarted.promise;
 
   // Close and reopen the same agentId while the first refetch is still in flight.
   await harness.hooks.get("agent.close.after")({
     agent: { id: agentId, background: false, parentAgentId: null },
   });
-  await openSession();
+  await harness.open(agentId);
 
-  const secondTurn = harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "new-turn",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  const secondTurn = harness.completeTurn(agentId, "new-turn", paseo);
 
   secondFetch.resolve({
     entries: [
@@ -277,55 +221,26 @@ test("stale dismiss from previous turn does not cancel a newer turn refetch", as
   const harness = createHarness();
   const agentId = "agent-dismiss-race";
   const events = [];
-  const refetchStarted = createDeferred();
-  const deferredFetch = createDeferred();
+  const refetchStarted = Promise.withResolvers();
+  const deferredFetch = Promise.withResolvers();
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
-          },
-          timeline: {
-            refetch() {
-              refetchStarted.resolve();
-              return deferredFetch.promise;
-            },
-          },
-        };
-      },
-    },
-  };
-
-  await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId,
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "running", background: false, labels: {} } }),
+    refetch() {
+      refetchStarted.resolve();
+      return deferredFetch.promise;
     },
   });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  await harness.open(agentId);
 
-  const turn2 = harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "turn-2",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+
+  const turn2 = harness.completeTurn(agentId, "turn-2", paseo);
   await refetchStarted.promise;
 
   // Late dismiss targeting turn-1 arrives while turn-2 is fetching.
-  const dismissed = await harness.handlers.get(suggestionsDismissRpc.name)(
+  const dismissed = await harness.dismiss(
     {
       agentId,
       turnKey: "turn-1",
@@ -356,30 +271,22 @@ test("stale dismiss from previous turn does not cancel a newer turn refetch", as
 test("watch refresh racing with turn.before does not fetch stale idle suggestions", async () => {
   const harness = createHarness();
   const agentId = "agent-watch-race";
-  const refreshStarted = createDeferred();
-  const deferredRefresh = createDeferred();
+  const refreshStarted = Promise.withResolvers();
+  const deferredRefresh = Promise.withResolvers();
   let refetchCalled = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            refreshStarted.resolve();
-            return deferredRefresh.promise;
-          },
-          timeline: {
-            async refetch() {
-              refetchCalled += 1;
-              return { entries: [] };
-            },
-          },
-        };
-      },
+  const paseo = createPaseo({
+    refresh() {
+      refreshStarted.resolve();
+      return deferredRefresh.promise;
     },
-  };
+    async refetch() {
+      refetchCalled += 1;
+      return { entries: [] };
+    },
+  });
 
-  const watchPromise = harness.handlers.get(suggestionsWatchSub.name)(
+  const watchPromise = harness.watch(
     { agentId },
     { paseo, push() {} },
   );
@@ -394,7 +301,7 @@ test("watch refresh racing with turn.before does not fetch stale idle suggestion
     agent: { id: agentId, background: false, status: "idle", labels: {} },
   });
   const unsub = await watchPromise;
-  await new Promise((r) => setTimeout(r, 15));
+  await setImmediate();
 
   assert.equal(refetchCalled, 0);
   unsub();
@@ -405,58 +312,29 @@ test("new subscriber arriving during an in-flight turn.after does not cancel it 
   const harness = createHarness();
   const agentId = "agent-watch-during-turn-after";
   const events = [];
-  const refetchStarted = createDeferred();
-  const deferredFetch = createDeferred();
+  const refetchStarted = Promise.withResolvers();
+  const deferredFetch = Promise.withResolvers();
   let refetchCount = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
-          },
-          timeline: {
-            refetch() {
-              refetchCount += 1;
-              if (refetchCount === 1) {
-                refetchStarted.resolve();
-                return deferredFetch.promise;
-              }
-              return Promise.resolve({ error: true });
-            },
-          },
-        };
-      },
-    },
-  };
-
-  await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId,
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch() {
+      refetchCount += 1;
+      if (refetchCount === 1) {
+        refetchStarted.resolve();
+        return deferredFetch.promise;
+      }
+      return Promise.resolve({ error: true });
     },
   });
 
-  const turnAfter = harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "turn-live",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.open(agentId);
+
+  const turnAfter = harness.completeTurn(agentId, "turn-live", paseo);
   await refetchStarted.promise;
 
   // Subscriber attaches mid-fetch; refresh() returns idle and must not start a competing refetch.
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
 
   deferredFetch.resolve({
     entries: [
@@ -482,44 +360,33 @@ test("first watch refresh racing with close.after does not fetch or restore sugg
   const harness = createHarness();
   const agentId = "agent-first-watch-close-race";
   const events = [];
-  const refreshStarted = createDeferred();
-  const deferredRefresh = createDeferred();
+  const refreshStarted = Promise.withResolvers();
+  const deferredRefresh = Promise.withResolvers();
   let refetchCalled = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            refreshStarted.resolve();
-            return deferredRefresh.promise;
-          },
-          timeline: {
-            async refetch() {
-              refetchCalled += 1;
-              return {
-                entries: [
-                  {
-                    turnId: "closed-turn",
-                    seqEnd: 5,
-                    item: {
-                      type: "assistant_message",
-                      text: "Old.\n\n```next-replies\nZombie suggestion\n```",
-                    },
-                  },
-                ],
-              };
+  const paseo = createPaseo({
+    refresh() {
+      refreshStarted.resolve();
+      return deferredRefresh.promise;
+    },
+    async refetch() {
+      refetchCalled += 1;
+      return {
+        entries: [
+          {
+            turnId: "closed-turn",
+            seqEnd: 5,
+            item: {
+              type: "assistant_message",
+              text: "Old.\n\n```next-replies\nZombie suggestion\n```",
             },
           },
-        };
-      },
+        ],
+      };
     },
-  };
+  });
 
-  const watchPromise = harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const watchPromise = harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
   await refreshStarted.promise;
 
   await harness.hooks.get("agent.close.after")({
@@ -530,7 +397,7 @@ test("first watch refresh racing with close.after does not fetch or restore sugg
     agent: { id: agentId, background: false, status: "idle", labels: {} },
   });
   const unsub = await watchPromise;
-  await new Promise((r) => setTimeout(r, 15));
+  await setImmediate();
 
   assert.equal(refetchCalled, 0);
   assert.deepEqual(events.at(-1).items, []);
@@ -542,46 +409,36 @@ test("invalidated in-flight refresh does not block subsequent watch recovery aft
   for (const mode of ["cancel", "toggle"]) {
     const harness = createHarness();
     const agentId = `agent-${mode}`;
-    const firstFetch = createDeferred();
-    const firstStarted = createDeferred();
-    const secondDone = createDeferred();
+    const firstFetch = Promise.withResolvers();
+    const firstStarted = Promise.withResolvers();
+    const secondDone = Promise.withResolvers();
     let refetchCalls = 0;
 
-    const paseo = {
-      agents: {
-        ref() {
-          return {
-            async refresh() {
-              return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
-            },
-            timeline: {
-              refetch() {
-                refetchCalls += 1;
-                if (refetchCalls === 1) {
-                  firstStarted.resolve();
-                  return firstFetch.promise;
-                }
-                secondDone.resolve();
-                return Promise.resolve({
-                  entries: [
-                    {
-                      turnId: "t-recover",
-                      seqEnd: 99,
-                      item: {
-                        type: "assistant_message",
-                        text: "Recovered.\n\n```next-replies\nRecovered option\n```",
-                      },
-                    },
-                  ],
-                });
+    const paseo = createPaseo({
+      refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+      refetch() {
+        refetchCalls += 1;
+        if (refetchCalls === 1) {
+          firstStarted.resolve();
+          return firstFetch.promise;
+        }
+        secondDone.resolve();
+        return Promise.resolve({
+          entries: [
+            {
+              turnId: "t-recover",
+              seqEnd: 99,
+              item: {
+                type: "assistant_message",
+                text: "Recovered.\n\n```next-replies\nRecovered option\n```",
               },
             },
-          };
-        },
+          ],
+        });
       },
-    };
+    });
 
-    const watch = harness.handlers.get(suggestionsWatchSub.name);
+    const { watch } = harness;
     const unsub1 = await watch({ agentId }, { paseo, push() {} });
     await firstStarted.promise;
     unsub1();
@@ -602,14 +459,14 @@ test("invalidated in-flight refresh does not block subsequent watch recovery aft
       firstFetch.resolve({ entries: [] });
       await Promise.resolve();
     } else {
-      harness.setEnabled(false);
-      harness.setEnabled(true);
+      harness.setPreferences({ enabled: false });
+      harness.setPreferences({ enabled: true });
     }
 
     const events = [];
     const unsub2 = await watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
     await secondDone.promise;
-    await new Promise((r) => setTimeout(r, 15));
+    await setImmediate();
 
     firstFetch.resolve({ entries: [] });
     assert.equal(refetchCalls, 2);
@@ -633,56 +490,29 @@ test("dismissed suggestions stay dismissed across resubscribe even without messa
     },
   ];
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
-          },
-          timeline: {
-            async refetch() {
-              return { entries: timelineEntries };
-            },
-          },
-        };
-      },
-    },
-  };
-
-  await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId,
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    async refetch() {
+      return { entries: timelineEntries };
     },
   });
 
+  await harness.open(agentId);
+
   const firstEvents = [];
-  const watch = harness.handlers.get(suggestionsWatchSub.name);
+  const { watch } = harness;
   const unsub1 = await watch(
     { agentId },
     { paseo, push: (ev) => firstEvents.push(ev) },
   );
 
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "turn-abc",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "turn-abc", paseo);
 
   const loaded = firstEvents.at(-1);
   assert.deepEqual(loaded.items, ["Run check"]);
   assert.equal(loaded.turnKey, "turn-abc");
 
-  const dismiss = harness.handlers.get(suggestionsDismissRpc.name);
-  assert.equal(await dismiss({ agentId, turnKey: loaded.turnKey }, { paseo }), true);
+  assert.equal(await harness.dismiss({ agentId, turnKey: loaded.turnKey }, { paseo }), true);
   unsub1();
 
   // Resubscribe to idle session without turnId -> must produce same turnKey and stay dismissed.
@@ -691,11 +521,384 @@ test("dismissed suggestions stay dismissed across resubscribe even without messa
     { agentId },
     { paseo, push: (ev) => secondEvents.push(ev) },
   );
-  await new Promise((r) => setTimeout(r, 15));
+  await setImmediate();
 
   assert.deepEqual(secondEvents.at(-1).items, []);
   unsub2();
   await harness.cleanup();
+});
+
+test("closed sessions recover the latest replies and indicator, respect dismissal and archive", async (t) => {
+  const harness = createHarness();
+  t.after(harness.cleanup);
+  const agentId = "closed-history";
+  const agent = { id: agentId, status: "closed", archivedAt: null, background: false };
+  const entries = [
+    { turnId: "t1", item: { type: "user_message", text: "Review" } },
+    {
+      turnId: "t1",
+      item: { type: "assistant_message", text: "Done.\n\n```next-replies\nRun tests\nShow diff\n```" },
+    },
+  ];
+  let reads = 0;
+  const ref = {
+    refresh: async () => ({ agent: { ...agent } }),
+    timeline: {
+      async refetch() {
+        reads++;
+        return { entries };
+      },
+    },
+  };
+  const paseo = { agents: { ref: () => ref } };
+  const events = [];
+  const watch = async () => {
+    const unsubscribe = await harness.watch(
+      { agentId },
+      { paseo, push: (event) => events.push(event) },
+    );
+    await setImmediate();
+    return unsubscribe;
+  };
+
+  const unsubscribe = await watch();
+  assert.deepEqual(events.at(-1).items, ["Run tests", "Show diff"]);
+  assert.equal(events.at(-1).attached, true);
+  harness.setPreferences({ enabled: false });
+  assert.deepEqual(events.at(-1).items, []);
+  assert.equal(events.at(-1).attached, false);
+  harness.setPreferences({ enabled: true });
+  await setImmediate();
+  assert.deepEqual(events.at(-1).items, ["Run tests", "Show diff"]);
+
+  assert.equal(await harness.dismiss({ agentId, turnKey: "t1" }, { paseo }), true);
+  unsubscribe();
+  await harness.hooks.get("agent.close.after")({ agent });
+  assert.equal(await harness.dismiss({ agentId, turnKey: "older" }, { paseo }), false);
+  const afterDismiss = events.length;
+  const stop = await watch();
+  assert.ok(events.slice(afterDismiss).every((ev) => ev.items.length === 0));
+  assert.equal(events.at(-1).attached, true);
+
+  agent.archivedAt = "2027-01-02T00:00:00Z";
+  await harness.hooks.get("agent.archive.after")({ agent, archivedAt: agent.archivedAt });
+  await harness.hooks.get("agent.close.after")({ agent });
+  stop();
+  const readsBeforeArchiveWatch = reads;
+  const stopArchived = await watch();
+  assert.equal(reads, readsBeforeArchiveWatch);
+  assert.deepEqual(events.at(-1).items, []);
+  assert.equal(events.at(-1).attached, false);
+  stopArchived();
+
+  // Restoring a stored conversation need not start a provider runtime.
+  agent.archivedAt = null;
+  const stopRestored = await watch();
+  assert.deepEqual(events.at(-1).items, ["Run tests", "Show diff"]);
+  assert.equal(events.at(-1).attached, true);
+  stopRestored();
+});
+
+function createRecoveryFixture(t) {
+  const harness = createHarness();
+  t.after(harness.cleanup);
+  const agentId = "recovery";
+  const agent = { id: agentId, status: "idle", background: false, archivedAt: null };
+  const events = [];
+  const entries = [
+    { turnId: "t1", item: { type: "user_message", text: "Review" } },
+    { turnId: "t1", item: { type: "assistant_message", text: "```next-replies\nContinue\n```" } },
+  ];
+  const ref = {
+    refresh: async () => ({ agent: { ...agent } }),
+    timeline: { refetch: async () => ({ entries }) },
+  };
+  const paseo = { agents: { ref: () => ref } };
+  const watch = (push = (ev) => events.push(ev)) =>
+    harness.watch({ agentId }, { paseo, push });
+  const dismiss = (turnKey) =>
+    harness.dismiss({ agentId, turnKey }, { paseo });
+  const close = () => {
+    agent.status = "closed";
+    return harness.hooks.get("agent.close.after")({ agent });
+  };
+  const beginTurn = async () => {
+    agent.status = "running";
+    await harness.hooks.get("agent.turn.before")({ agent, turnId: "t2" });
+  };
+  const finishTurn = async (user, assistant, outcome = { kind: "completed" }) => {
+    entries.push(
+      { turnId: "t2", item: { type: "user_message", text: user } },
+      { turnId: "t2", item: { type: "assistant_message", text: assistant } },
+    );
+    agent.status = "idle";
+    await harness.hooks.get("agent.turn.after")({ agent, turnId: "t2", outcome }, { paseo });
+  };
+  return { harness, events, ref, watch, dismiss, close, beginTurn, finishTurn };
+}
+
+function pauseAccessCheck(ref, skip = 0) {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const refresh = ref.refresh;
+  ref.refresh = async () => {
+    if (skip > 0) {
+      skip--;
+      return refresh();
+    }
+    ref.refresh = refresh;
+    started.resolve();
+    await release.promise;
+    return refresh();
+  };
+  return { started: started.promise, resume: release.resolve };
+}
+
+test("runtime cleanup during the initial push still recovers suggestions", async (t) => {
+  const { events, watch, close } = createRecoveryFixture(t);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const watching = watch(async (ev) => {
+    events.push(ev);
+    if (events.length === 1) {
+      started.resolve();
+      await release.promise;
+    }
+  });
+  await started.promise;
+  const closing = close();
+  release.resolve();
+  await Promise.all([watching, closing]);
+  await setImmediate();
+  assert.deepEqual(events.at(-1).items, ["Continue"]);
+  assert.equal(events.at(-1).attached, true);
+});
+
+test("runtime cleanup during preference verification restarts recovery", async (t) => {
+  const { harness, events, ref, watch, close } = createRecoveryFixture(t);
+  await watch();
+  await setImmediate();
+  assert.deepEqual(events.at(-1).items, ["Continue"]);
+  // The settings broadcast verifies the viewer before the recovery pass does.
+  const recovery = pauseAccessCheck(ref, 1);
+  harness.setPreferences({ genUiAutoYield: false });
+  await recovery.started;
+  await close();
+  recovery.resume();
+  await setImmediate();
+  assert.deepEqual(events.at(-1).items, ["Continue"]);
+  assert.equal(events.at(-1).attached, true);
+});
+
+test("runtime cleanup leaves a canceled turn's partial suggestions hidden", async (t) => {
+  const { events, watch, beginTurn, finishTurn, close } = createRecoveryFixture(t);
+  await watch();
+  await setImmediate();
+  await beginTurn();
+  await finishTurn("Continue", "```next-replies\nPartial\n```", { kind: "canceled", reason: "user" });
+  await close();
+  assert.deepEqual(events.at(-1).items, []);
+  assert.equal(events.at(-1).attached, true);
+});
+
+test("dismissal survives a preference refresh while access is being verified", async (t) => {
+  const { harness, events, ref, watch, dismiss } = createRecoveryFixture(t);
+  await watch();
+  await setImmediate();
+  const check = pauseAccessCheck(ref);
+  const pending = dismiss("t1");
+  await check.started;
+  const reload = Promise.withResolvers();
+  const refetch = ref.timeline.refetch;
+  ref.timeline.refetch = async () => {
+    await reload.promise;
+    return refetch();
+  };
+  harness.setPreferences({ genUiAutoYield: false });
+  await setImmediate();
+  check.resume();
+  const accepted = await pending;
+  reload.resolve();
+  await setImmediate();
+  assert.deepEqual(events.at(-1).items, []);
+  assert.equal(accepted, true);
+});
+
+test("dismissal survives the start of a GenUI repair during access verification", async (t) => {
+  const { events, ref, watch, dismiss, beginTurn, finishTurn } = createRecoveryFixture(t);
+  await watch();
+  await setImmediate();
+  const check = pauseAccessCheck(ref);
+  const pending = dismiss("t1");
+  await check.started;
+  await beginTurn();
+  check.resume();
+  const accepted = await pending;
+  await finishTurn("[genui] Fix block 1", '```ui\nCard("Fixed", [Text("OK")])\n```');
+  assert.deepEqual(events.at(-1).items, []);
+  assert.equal(accepted, true);
+});
+
+test("late dismissal cannot overwrite a newer dismissal", async (t) => {
+  const { events, ref, watch, dismiss, beginTurn, finishTurn } = createRecoveryFixture(t);
+  await watch();
+  await setImmediate();
+  const check = pauseAccessCheck(ref);
+  const pending = dismiss("t1");
+  await check.started;
+  await beginTurn();
+  await finishTurn("Continue", "```next-replies\nFresh\n```");
+  assert.equal(await dismiss("t2"), true);
+  check.resume();
+  assert.equal(await pending, false);
+  await watch();
+  await setImmediate();
+  assert.deepEqual(events.at(-1).items, []);
+});
+
+for (const revoked of [false, true]) {
+  test(`turn completed during watch revalidation, access ${revoked ? "revoked" : "retained"}`, async (t) => {
+    const { events, ref, watch, close, beginTurn, finishTurn } = createRecoveryFixture(t);
+    const first = pauseAccessCheck(ref);
+    const watching = watch();
+    await first.started;
+    await close();
+    const second = pauseAccessCheck(ref);
+    first.resume();
+    await second.started;
+    await beginTurn();
+    await finishTurn("Continue", "```next-replies\nFresh\n```");
+    if (revoked) ref.refresh = async () => null;
+    second.resume();
+    if (revoked) {
+      await assert.rejects(watching, /Agent not accessible/);
+      assert.deepEqual(events, []);
+    } else {
+      await watching;
+      assert.deepEqual(events.at(-1).items, ["Fresh"]);
+      assert.equal(events.at(-1).turnKey, "t2");
+    }
+  });
+}
+
+test("runtime cleanup retries interrupted history reads and rechecks each viewer", async (t) => {
+  const harness = createHarness();
+  t.after(harness.cleanup);
+  const agentId = "closed-mid-read";
+  const agent = { id: agentId, status: "idle", background: false };
+  const pending = Promise.withResolvers();
+  const viewers = [
+    { allowed: true, events: [] },
+    { allowed: true, events: [] },
+  ];
+  const { watch } = harness;
+  let reads = 0;
+  const page = (reply) => ({
+    entries: [
+      { turnId: "t1", item: { type: "user_message", text: "Review" } },
+      { turnId: "t1", item: { type: "assistant_message", text: "```next-replies\n" + reply + "\n```" } },
+    ],
+  });
+  for (const viewer of viewers) {
+    const ref = {
+      refresh: async () => ({ agent: viewer.allowed ? { ...agent } : null }),
+      timeline: {
+        async refetch() {
+          reads++;
+          return reads === 1 ? pending.promise : page("Continue");
+        },
+      },
+    };
+    const unsubscribe = await watch(
+      { agentId },
+      { paseo: { agents: { ref: () => ref } }, push: (ev) => viewer.events.push(ev) },
+    );
+    t.after(unsubscribe);
+  }
+  assert.equal(reads, 1);
+  agent.status = "closed";
+  await harness.hooks.get("agent.close.after")({ agent });
+  assert.equal(reads, 2);
+  pending.resolve(page("Stale"));
+  await setImmediate();
+  for (const { events } of viewers) {
+    assert.deepEqual(events.at(-1).items, ["Continue"]);
+    assert.equal(events.at(-1).attached, true);
+  }
+
+  viewers[0].allowed = false;
+  await harness.hooks.get("agent.close.after")({ agent });
+  assert.deepEqual(viewers[0].events.at(-1).items, []);
+  assert.equal(viewers[0].events.at(-1).attached, false);
+  assert.deepEqual(viewers[1].events.at(-1).items, ["Continue"]);
+  assert.equal(viewers[1].events.at(-1).attached, true);
+  assert.equal(reads, 2);
+});
+
+test("a close during initial access verification recovers only from a fresh closed snapshot", async (t) => {
+  const harness = createHarness();
+  t.after(harness.cleanup);
+  const agentId = "closing-during-watch";
+  const started = Promise.withResolvers();
+  const first = Promise.withResolvers();
+  let checks = 0;
+  const ref = {
+    async refresh() {
+      checks++;
+      if (checks === 1) {
+        started.resolve();
+        return first.promise;
+      }
+      return { agent: { id: agentId, status: "closed" } };
+    },
+    timeline: {
+      refetch: async () => ({
+        entries: [
+          { turnId: "t1", item: { type: "assistant_message", text: "```next-replies\nResume\n```" } },
+        ],
+      }),
+    },
+  };
+  const events = [];
+  const watching = harness.watch(
+    { agentId },
+    { paseo: { agents: { ref: () => ref } }, push: (ev) => events.push(ev) },
+  );
+  await started.promise;
+  await harness.hooks.get("agent.close.after")({ agent: { id: agentId } });
+  first.resolve({ agent: { id: agentId, status: "idle" } });
+  const stop = await watching;
+  await setImmediate();
+  assert.deepEqual(events.at(-1).items, ["Resume"]);
+  assert.equal(events.at(-1).attached, true);
+  stop();
+});
+
+test("closed history can restore the indicator without reusing an earlier turn's replies", async (t) => {
+  const harness = createHarness();
+  t.after(harness.cleanup);
+  const agentId = "closed-newer-turn";
+  const events = [];
+  const ref = {
+    refresh: async () => ({ agent: { id: agentId, status: "closed" } }),
+    timeline: {
+      refetch: async () => ({
+        entries: [
+          { turnId: "t1", item: { type: "assistant_message", text: "```next-replies\nOld reply\n```" } },
+          { turnId: "t2", item: { type: "user_message", text: "Thanks" } },
+          { turnId: "t2", item: { type: "assistant_message", text: "OK" } },
+        ],
+      }),
+    },
+  };
+  const stop = await harness.watch(
+    { agentId },
+    { paseo: { agents: { ref: () => ref } }, push: (ev) => events.push(ev) },
+  );
+  await setImmediate();
+  assert.ok(events.every((ev) => ev.items.length === 0));
+  assert.equal(events.at(-1).attached, true);
+  stop();
 });
 
 test("skips paseo-bots delegated sessions across open, turn.after, and watch", async () => {
@@ -703,69 +906,42 @@ test("skips paseo-bots delegated sessions across open, turn.after, and watch", a
   const agentId = "bot-delegated-1";
   let refetchCalled = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return {
-              agent: {
-                id: agentId,
-                background: false,
-                status: "idle",
-                labels: { "paseo-bots.asked-by": "bot-leader" },
-              },
-            };
-          },
-          timeline: {
-            async refetch() {
-              refetchCalled += 1;
-              return {
-                entries: [
-                  {
-                    turnId: "t1",
-                    seqEnd: 1,
-                    item: {
-                      type: "assistant_message",
-                      text: "Reply\n\n```next-replies\nShould not appear\n```",
-                    },
-                  },
-                ],
-              };
+  const paseo = createPaseo({
+    async refresh() {
+      return {
+        agent: {
+          id: agentId,
+          background: false,
+          status: "idle",
+          labels: { "paseo-bots.asked-by": "bot-leader" },
+        },
+      };
+    },
+    async refetch() {
+      refetchCalled += 1;
+      return {
+        entries: [
+          {
+            turnId: "t1",
+            seqEnd: 1,
+            item: {
+              type: "assistant_message",
+              text: "Reply\n\n```next-replies\nShould not appear\n```",
             },
           },
-        };
-      },
-    },
-  };
-
-  const openRes = await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId,
-      purpose: "interactive",
-      background: false,
-      labels: { "paseo-bots.asked-by": "bot-leader" },
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
+        ],
+      };
     },
   });
+
+  const openRes = await harness.open(agentId, { labels: { "paseo-bots.asked-by": "bot-leader" } });
   assert.equal(openRes, undefined);
 
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t1", paseo);
 
   const events = [];
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 15));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
 
   assert.equal(refetchCalled, 0);
   assert.equal(events.at(-1).attached, false);
@@ -777,44 +953,17 @@ test("skips paseo-bots delegated sessions across open, turn.after, and watch", a
 test("agent.open.before injects GenUI coordination only when GenUI is active", async () => {
   const harness = createHarness();
 
-  const plainRes = await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-plain",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-      tools: [],
-    },
-  });
+  const plainRes = await harness.open("agent-plain", { tools: [] });
   assert.deepEqual(plainRes.appendSystemPrompt, [SYSTEM_INSTRUCTION]);
 
-  const toolRes = await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-genui-tool",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-      tools: [{ name: GENUI_RENDER_TOOL }],
-    },
-  });
+  const toolRes = await harness.open("agent-genui-tool", { tools: [{ name: GENUI_RENDER_TOOL }] });
   assert.deepEqual(toolRes.appendSystemPrompt, [
     `${SYSTEM_INSTRUCTION}\n${GENUI_COORDINATION_INSTRUCTION}`,
   ]);
 
-  const promptRes = await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-genui-prompt",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [`${GENUI_PROMPT_MARKER}\n# Inline UI`],
-      tools: [],
-    },
+  const promptRes = await harness.open("agent-genui-prompt", {
+    appendSystemPrompt: [`${GENUI_PROMPT_MARKER}\n# Inline UI`],
+    tools: [],
   });
   assert.equal(promptRes.appendSystemPrompt.length, 2);
   assert.equal(
@@ -831,27 +980,12 @@ test("yields suggestions on interactive ui fence or render_ui genui-block, keeps
   const events = [];
   let entries = [];
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "running", labels: {} } };
-          },
-          timeline: {
-            async refetch() {
-              return { entries };
-            },
-          },
-        };
-      },
-    },
-  };
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "running", background: false, labels: {} } }),
+    refetch: async () => ({ entries }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
 
   // 1. Pure display UI mentioning interactive component names in text -> keep suggestions.
   entries = [
@@ -876,14 +1010,7 @@ test("yields suggestions on interactive ui fence or render_ui genui-block, keeps
       },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t1", paseo);
   assert.deepEqual(events.at(-1).items, ["Implement plan", "Show diff"]);
   assert.equal(events.at(-1).attached, true);
 
@@ -910,14 +1037,7 @@ test("yields suggestions on interactive ui fence or render_ui genui-block, keeps
       },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t2",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t2", paseo);
   assert.deepEqual(events.at(-1).items, []);
 
   // 3. Interactive card emitted via render_ui plugin timeline entry -> yield suggestions.
@@ -943,14 +1063,7 @@ test("yields suggestions on interactive ui fence or render_ui genui-block, keeps
       },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t3",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t3", paseo);
   assert.deepEqual(events.at(-1).items, []);
 
   unsub();
@@ -963,39 +1076,14 @@ test("preserves previous turn suggestions across [genui] autoRepair unless repai
   const events = [];
   let entries = [];
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
-          },
-          timeline: {
-            async refetch() {
-              return { entries };
-            },
-          },
-        };
-      },
-    },
-  };
-
-  await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId,
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-      tools: [{ name: GENUI_RENDER_TOOL }],
-    },
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({ entries }),
   });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  await harness.open(agentId, { tools: [{ name: GENUI_RENDER_TOOL }] });
+
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
 
   // Original turn had broken ui + valid next-replies, followed by [genui] repair turn with fixed display ui.
   entries = [
@@ -1043,91 +1131,66 @@ test("preserves previous turn suggestions across [genui] autoRepair unless repai
     agent: { id: agentId, background: false, parentAgentId: null },
     turnId: "t2",
   });
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t2",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t2", paseo);
 
   assert.deepEqual(events.at(-1).items, ["Check logs", "Run tests"]);
   assert.equal(events.at(-1).turnKey, "msg-orig");
 
   // Dismissing the preserved turnKey keeps it dismissed even on subsequent watch recovery.
   assert.equal(
-    await harness.handlers.get(suggestionsDismissRpc.name)({ agentId, turnKey: "msg-orig" }, { paseo }),
+    await harness.dismiss({ agentId, turnKey: "msg-orig" }, { paseo }),
     true,
   );
   unsub();
 
   const eventsAfterResub = [];
-  const unsub2 = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => eventsAfterResub.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 15));
+  const unsub2 = await harness.watch({ agentId }, { paseo, push: (ev) => eventsAfterResub.push(ev) });
+  await setImmediate();
   assert.deepEqual(eventsAfterResub.at(-1).items, []);
   unsub2();
 
   // If the repaired ui block turns out to be interactive, yield instead of restoring old suggestions.
   const events3 = [];
-  const unsub3 = await harness.handlers.get(suggestionsWatchSub.name)(
+  const unsub3 = await harness.watch(
     { agentId: "agent-genui-repair-interactive" },
     {
-      paseo: {
-        agents: {
-          ref() {
-            return {
-              async refresh() {
-                return {
-                  agent: {
-                    id: "agent-genui-repair-interactive",
-                    background: false,
-                    status: "idle",
-                    labels: {},
-                  },
-                };
-              },
-              timeline: {
-                async refetch() {
-                  return {
-                    entries: [
-                      { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Help choose" } },
-                      {
-                        turnId: "t1",
-                        seqEnd: 2,
-                        item: {
-                          type: "assistant_message",
-                          text: "Pick one.\n\n```next-replies\nOption A\n```",
-                        },
-                      },
-                      {
-                        turnId: "t2",
-                        seqEnd: 3,
-                        item: { type: "user_message", text: "[genui] Fix block 1" },
-                      },
-                      {
-                        turnId: "t2",
-                        seqEnd: 4,
-                        item: {
-                          type: "assistant_message",
-                          text: '```ui\nCard("Pick", [Decision([{name: "A", scores: [5]}], ["Cost"])])\n```',
-                        },
-                      },
-                    ],
-                  };
+      paseo: createPaseo({
+        refresh: async () => ({
+          agent: { id: "agent-genui-repair-interactive", status: "idle", background: false, labels: {} },
+        }),
+        async refetch() {
+          return {
+            entries: [
+              { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Help choose" } },
+              {
+                turnId: "t1",
+                seqEnd: 2,
+                item: {
+                  type: "assistant_message",
+                  text: "Pick one.\n\n```next-replies\nOption A\n```",
                 },
               },
-            };
-          },
+              {
+                turnId: "t2",
+                seqEnd: 3,
+                item: { type: "user_message", text: "[genui] Fix block 1" },
+              },
+              {
+                turnId: "t2",
+                seqEnd: 4,
+                item: {
+                  type: "assistant_message",
+                  text: '```ui\nCard("Pick", [Decision([{name: "A", scores: [5]}], ["Cost"])])\n```',
+                },
+              },
+            ],
+          };
         },
-      },
+      }),
       push: (ev) => events3.push(ev),
     },
   );
-  await new Promise((r) => setTimeout(r, 15));
+  await setImmediate();
   assert.deepEqual(events3.at(-1).items, []);
 
   unsub3();
@@ -1140,27 +1203,12 @@ test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next
   const events = [];
   let entries = [];
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            return { agent: { id: agentId, background: false, status: "idle", labels: {} } };
-          },
-          timeline: {
-            async refetch() {
-              return { entries };
-            },
-          },
-        };
-      },
-    },
-  };
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({ entries }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
 
   // 1. render_ui block with FollowUps and no assistant_message -> extracts FollowUps with block messageId turnKey.
   entries = [
@@ -1180,21 +1228,14 @@ test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next
       },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t1", paseo);
   assert.deepEqual(events.at(-1).items, ["Check coverage", "Run lint"]);
   assert.equal(events.at(-1).turnKey, "genui-render-1");
   assert.equal(events.at(-1).attached, false);
 
   // Dismissing the render_ui turnKey persists across resubscribe.
   assert.equal(
-    await harness.handlers.get(suggestionsDismissRpc.name)(
+    await harness.dismiss(
       { agentId, turnKey: "genui-render-1" },
       { paseo },
     ),
@@ -1203,11 +1244,8 @@ test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next
   unsub();
 
   const resubEvents = [];
-  const unsub2 = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => resubEvents.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 15));
+  const unsub2 = await harness.watch({ agentId }, { paseo, push: (ev) => resubEvents.push(ev) });
+  await setImmediate();
   assert.deepEqual(resubEvents.at(-1).items, []);
 
   // 2. When next-replies is also present, prefer next-replies over FollowUps.
@@ -1234,14 +1272,7 @@ test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next
       },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t2",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t2", paseo);
   assert.deepEqual(resubEvents.at(-1).items, ["From next-replies"]);
 
   // 3. When Form coexists with FollowUps, submitting UI still yields.
@@ -1257,14 +1288,7 @@ test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next
       },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t3",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t3", paseo);
   assert.deepEqual(resubEvents.at(-1).items, []);
 
   unsub2();
@@ -1332,16 +1356,16 @@ test("recovers attached state from earlier next-replies in timeline tail after p
   };
 
   const attachedEvents = [];
-  const unsub1 = await harness.handlers.get(suggestionsWatchSub.name)(
+  const unsub1 = await harness.watch(
     { agentId: agentAttached },
     { paseo, push: (ev) => attachedEvents.push(ev) },
   );
   const unattachedEvents = [];
-  const unsub2 = await harness.handlers.get(suggestionsWatchSub.name)(
+  const unsub2 = await harness.watch(
     { agentId: agentUnattached },
     { paseo, push: (ev) => unattachedEvents.push(ev) },
   );
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
 
   assert.equal(attachedEvents.at(-1).attached, true);
   assert.deepEqual(attachedEvents.at(-1).items, []);
@@ -1358,54 +1382,41 @@ test("walks older timeline page to recover attached state across long tool-call 
   const agentId = "agent-long-tool-chain";
   const calls = [];
 
-  const paseo = {
-    agents: {
-      ref() {
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async (opts) => {
+      calls.push(opts);
+      if (opts.direction === "tail") {
         return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async (opts) => {
-              calls.push(opts);
-              if (opts.direction === "tail") {
-                return {
-                  entries: [
-                    { turnId: "t2", seqEnd: 40, item: { type: "tool_call", name: "run_command" } },
-                    { turnId: "t2", seqEnd: 41, item: { type: "assistant_message", text: "Done." } },
-                  ],
-                  hasOlder: true,
-                  startCursor: 11,
-                };
-              }
-              return {
-                entries: [
-                  { turnId: "t1", seqEnd: 9, item: { type: "user_message", text: "Check" } },
-                  {
-                    turnId: "t1",
-                    seqEnd: 10,
-                    item: {
-                      type: "assistant_message",
-                      text: "Checked.\n\n```next-replies\nShip fix\n```\n",
-                    },
-                  },
-                ],
-                hasOlder: false,
-                startCursor: null,
-              };
+          entries: [
+            { turnId: "t2", seqEnd: 40, item: { type: "tool_call", name: "run_command" } },
+            { turnId: "t2", seqEnd: 41, item: { type: "assistant_message", text: "Done." } },
+          ],
+          hasOlder: true,
+          startCursor: 11,
+        };
+      }
+      return {
+        entries: [
+          { turnId: "t1", seqEnd: 9, item: { type: "user_message", text: "Check" } },
+          {
+            turnId: "t1",
+            seqEnd: 10,
+            item: {
+              type: "assistant_message",
+              text: "Checked.\n\n```next-replies\nShip fix\n```\n",
             },
           },
-        };
-      },
+        ],
+        hasOlder: false,
+        startCursor: null,
+      };
     },
-  };
+  });
 
   const events = [];
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 25));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
 
   assert.equal(calls.length, 2);
   assert.equal(calls[0].direction, "tail");
@@ -1441,38 +1452,25 @@ test("honors showStatusDot, genUiAutoYield, and genUiFollowUpsFallback preferenc
     },
   ];
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({ entries }),
-          },
-        };
-      },
-    },
-  };
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({ entries }),
+  });
 
   const events = [];
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 20));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
   assert.equal(events.at(-1).showStatusDot, true);
   assert.deepEqual(events.at(-1).items, []);
 
   // Turning off status dot updates subscribers after live access verification.
   harness.setPreferences({ showStatusDot: false });
-  await new Promise((r) => setTimeout(r, 15));
+  await setImmediate();
   assert.equal(events.at(-1).showStatusDot, false);
 
   // Turning off genUiAutoYield refreshes idle subscribers and exposes next-replies.
   harness.setPreferences({ genUiAutoYield: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Keep showing when yield is off"]);
 
   // Turning off genUiFollowUpsFallback skips FollowUps-only extraction.
@@ -1488,11 +1486,11 @@ test("honors showStatusDot, genUiAutoYield, and genUiFollowUpsFallback preferenc
     },
   ];
   harness.setPreferences({ genUiFollowUpsFallback: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, []);
 
   harness.setPreferences({ genUiFollowUpsFallback: true });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Follow up A"]);
 
   unsub();
@@ -1505,65 +1503,39 @@ test("watch and dismiss verify caller visibility before returning or mutating ca
   const authorizedEvents = [];
   const unauthorizedEvents = [];
 
-  const authorizedPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-secret",
-                    text: "Done.\n\n```next-replies\nConfidential next step\n```",
-                  },
-                },
-              ],
-            }),
+  const authorizedPaseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-secret",
+            text: "Done.\n\n```next-replies\nConfidential next step\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
   let unauthorizedRefreshCalls = 0;
-  const unauthorizedPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => {
-            unauthorizedRefreshCalls += 1;
-            throw new Error("forbidden");
-          },
-          timeline: {
-            refetch: async () => {
-              throw new Error("should not reach timeline");
-            },
-          },
-        };
-      },
+  const unauthorizedPaseo = createPaseo({
+    refresh: async () => {
+      unauthorizedRefreshCalls += 1;
+      throw new Error("forbidden");
     },
-  };
+    refetch: async () => {
+      throw new Error("should not reach timeline");
+    },
+  });
 
-  const watch = harness.handlers.get(suggestionsWatchSub.name);
-  const dismiss = harness.handlers.get(suggestionsDismissRpc.name);
+  const { watch, dismiss } = harness;
 
   // Populate cache via authorized turn.after.
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo: authorizedPaseo },
-  );
+  await harness.completeTurn(agentId, "t1", authorizedPaseo);
 
   // Unauthorized caller must be rejected and receive zero cached events.
   await assert.rejects(
@@ -1591,61 +1563,31 @@ test("watch and dismiss verify caller visibility before returning or mutating ca
 
 test("cold-start open waits for settings.read(), ignores stale read after subscribe, and fails closed on read error", async () => {
   // 1. Delayed settings.read() returning disabled prevents cold-start prompt injection.
-  const readDeferred = createDeferred();
+  const readDeferred = Promise.withResolvers();
   const harness = createHarness({
-    initialEnabled: false,
     readSettings: () => readDeferred.promise,
   });
-  const openPromise = harness.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-cold",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-    },
-  });
+  const openPromise = harness.open("agent-cold");
   readDeferred.resolve({
     status: "ready",
-    values: {
-      enabled: false,
-      showStatusDot: true,
-      genUiAutoYield: true,
-      genUiFollowUpsFallback: true,
-    },
+    values: quickReplySettings.schema.parse({ enabled: false }),
   });
   const opened = await openPromise;
   assert.equal(opened, undefined);
   await harness.cleanup();
 
   // 2. Late settings.read() does not overwrite a newer subscribe() update.
-  const lateRead = createDeferred();
+  const lateRead = Promise.withResolvers();
   const harness2 = createHarness({
-    initialEnabled: true,
     readSettings: () => lateRead.promise,
   });
-  harness2.setEnabled(false);
+  harness2.setPreferences({ enabled: false });
   lateRead.resolve({
     status: "ready",
-    values: {
-      enabled: true,
-      showStatusDot: true,
-      genUiAutoYield: true,
-      genUiFollowUpsFallback: true,
-    },
+    values: quickReplySettings.schema.parse({ enabled: true }),
   });
-  await new Promise((r) => setTimeout(r, 10));
-  const opened2 = await harness2.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-late-read",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-    },
-  });
+  await setImmediate();
+  const opened2 = await harness2.open("agent-late-read");
   assert.equal(opened2, undefined);
   await harness2.cleanup();
 
@@ -1653,68 +1595,48 @@ test("cold-start open waits for settings.read(), ignores stale read after subscr
   const harness3 = createHarness({
     readSettings: () => Promise.reject(new Error("settings store unavailable")),
   });
-  const opened3 = await harness3.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-read-fail",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-    },
-  });
+  const opened3 = await harness3.open("agent-read-fail");
   assert.equal(opened3, undefined);
   await harness3.cleanup();
 });
 
 test("preference refresh respects turn.before races and background eligibility", async () => {
-  // M2: toggling GenUI preference while turn.before fires must not restore old suggestions.
+  // Toggling GenUI preference while turn.before fires must not restore old suggestions.
   const harness = createHarness();
   const agentId = "agent-pref-race";
   const events = [];
   let refreshCount = 0;
   let timelineFetches = 0;
-  const secondRefreshStarted = createDeferred();
-  const secondRefresh = createDeferred();
+  const secondRefreshStarted = Promise.withResolvers();
+  const secondRefresh = Promise.withResolvers();
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            refreshCount += 1;
-            if (refreshCount === 1) {
-              return Promise.resolve({
-                agent: { id: agentId, status: "running", background: false, labels: {} },
-              });
-            }
-            secondRefreshStarted.resolve();
-            return secondRefresh.promise;
-          },
-          timeline: {
-            async refetch() {
-              timelineFetches += 1;
-              return {
-                entries: [
-                  { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                  {
-                    turnId: "t1",
-                    seqEnd: 2,
-                    item: { type: "assistant_message", text: "Done.\n\n```next-replies\nOld\n```" },
-                  },
-                ],
-              };
-            },
-          },
-        };
-      },
+  const paseo = createPaseo({
+    refresh() {
+      refreshCount += 1;
+      if (refreshCount === 1) {
+        return Promise.resolve({
+          agent: { id: agentId, status: "running", background: false, labels: {} },
+        });
+      }
+      secondRefreshStarted.resolve();
+      return secondRefresh.promise;
     },
-  };
+    async refetch() {
+      timelineFetches += 1;
+      return {
+        entries: [
+          { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+          {
+            turnId: "t1",
+            seqEnd: 2,
+            item: { type: "assistant_message", text: "Done.\n\n```next-replies\nOld\n```" },
+          },
+        ],
+      };
+    },
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
   harness.setPreferences({ genUiAutoYield: false });
   await secondRefreshStarted.promise;
 
@@ -1725,39 +1647,31 @@ test("preference refresh respects turn.before races and background eligibility",
   secondRefresh.resolve({
     agent: { id: agentId, status: "idle", background: false, labels: {} },
   });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(timelineFetches, 0);
   assert.deepEqual(events.at(-1).items, []);
   unsub();
   await harness.cleanup();
 
-  // M3: background agent subscribed while disabled must not fetch when re-enabled.
+  // A background agent subscribed while disabled must not fetch when re-enabled.
   const harnessBg = createHarness({ initialEnabled: false });
   let bgTimelineFetches = 0;
-  const bgPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: "agent-bg", status: "idle", background: true, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => {
-              bgTimelineFetches += 1;
-              return { entries: [] };
-            },
-          },
-        };
-      },
+  const bgPaseo = createPaseo({
+    refresh: async () => ({
+      agent: { id: "agent-bg", status: "idle", background: true, labels: {} },
+    }),
+    refetch: async () => {
+      bgTimelineFetches += 1;
+      return { entries: [] };
     },
-  };
+  });
   const bgEvents = [];
-  const bgUnsub = await harnessBg.handlers.get(suggestionsWatchSub.name)(
+  const bgUnsub = await harnessBg.watch(
     { agentId: "agent-bg" },
     { paseo: bgPaseo, push: (ev) => bgEvents.push(ev) },
   );
-  harnessBg.setEnabled(true);
-  await new Promise((r) => setTimeout(r, 20));
+  harnessBg.setPreferences({ enabled: true });
+  await setImmediate();
   assert.equal(bgTimelineFetches, 0);
   assert.deepEqual(bgEvents.at(-1).items, []);
   bgUnsub();
@@ -1768,44 +1682,27 @@ test("toggling GenUI settings while unsubscribed invalidates cached suggestions 
   const harness = createHarness();
   const agentId = "agent-offline-pref";
   let refetchCount = 0;
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => {
-              refetchCount += 1;
-              return {
-                entries: [
-                  { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                  {
-                    turnId: "t1",
-                    seqEnd: 2,
-                    item: {
-                      type: "assistant_message",
-                      text: '```ui\nCard("Summary", [FollowUps(["Fallback item"])])\n```',
-                    },
-                  },
-                ],
-              };
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => {
+      refetchCount += 1;
+      return {
+        entries: [
+          { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+          {
+            turnId: "t1",
+            seqEnd: 2,
+            item: {
+              type: "assistant_message",
+              text: '```ui\nCard("Summary", [FollowUps(["Fallback item"])])\n```',
             },
           },
-        };
-      },
+        ],
+      };
     },
-  };
+  });
 
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t1", paseo);
   assert.equal(refetchCount, 1);
 
   // Toggle FollowUps fallback off while nobody is subscribed.
@@ -1813,11 +1710,8 @@ test("toggling GenUI settings while unsubscribed invalidates cached suggestions 
 
   // Resubscribe -> must NOT receive stale cached fallback; must recompute empty.
   const events = [];
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 20));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
   assert.equal(refetchCount, 2);
   assert.deepEqual(events.at(-1).items, []);
   unsub();
@@ -1827,23 +1721,15 @@ test("toggling GenUI settings while unsubscribed invalidates cached suggestions 
 test("failed initial push cleans up subscriber and multi-client unsubscribe falls back to remaining caller", async () => {
   const harness = createHarness();
   const agentId = "agent-sub-cleanup";
-  const makePaseo = (onRefresh) => ({
-    agents: {
-      ref() {
-        return {
-          refresh: async () => {
-            onRefresh?.();
-            return { agent: { id: agentId, status: "idle", background: false, labels: {} } };
-          },
-          timeline: {
-            refetch: async () => ({ entries: [] }),
-          },
-        };
-      },
+  const makePaseo = (onRefresh) => createPaseo({
+    refresh: async () => {
+      onRefresh?.();
+      return { agent: { id: agentId, status: "idle", background: false, labels: {} } };
     },
+    refetch: async () => ({ entries: [] }),
   });
 
-  const watch = harness.handlers.get(suggestionsWatchSub.name);
+  const { watch } = harness;
   let failedPushCalls = 0;
   await assert.rejects(
     () =>
@@ -1881,7 +1767,7 @@ test("failed initial push cleans up subscriber and multi-client unsubscribe fall
 
   unsub2();
   harness.setPreferences({ genUiAutoYield: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(client1Refreshes, 2);
   assert.equal(client2Refreshes, 1);
 
@@ -1895,39 +1781,26 @@ test("turnKey is bounded to MAX_TURN_KEY_LEN and dismiss rejects empty turnKey",
   const events = [];
   const hugeId = `msg-${"x".repeat(320)}`;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Go" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: hugeId,
-                    text: "Done.\n\n```next-replies\nNext step\n```",
-                  },
-                },
-              ],
-            }),
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Go" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: hugeId,
+            text: "Done.\n\n```next-replies\nNext step\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 20));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
 
   const latest = events.at(-1);
   assert.ok(latest.turnKey.length > 0 && latest.turnKey.length <= MAX_TURN_KEY_LEN);
@@ -1942,12 +1815,11 @@ test("turnKey is bounded to MAX_TURN_KEY_LEN and dismiss rejects empty turnKey",
   );
 
   // Runtime guard also rejects empty turnKey and preserves current suggestions.
-  const dismiss = harness.handlers.get(suggestionsDismissRpc.name);
-  assert.equal(await dismiss({ agentId, turnKey: "" }, { paseo }), false);
+  assert.equal(await harness.dismiss({ agentId, turnKey: "" }, { paseo }), false);
   assert.deepEqual(events.at(-1).items, ["Next step"]);
 
   // Matching bounded turnKey dismisses cleanly.
-  assert.equal(await dismiss({ agentId, turnKey: latest.turnKey }, { paseo }), true);
+  assert.equal(await harness.dismiss({ agentId, turnKey: latest.turnKey }, { paseo }), true);
   assert.deepEqual(events.at(-1).items, []);
 
   unsub();
@@ -1960,38 +1832,30 @@ test("established subscription stops receiving suggestions once caller loses acc
   const eventsA = [];
   const eventsB = [];
   let allowA = true;
-  const delayedVerifyB = createDeferred();
+  const delayedVerifyB = Promise.withResolvers();
   let delayNextB = false;
 
-  const makePaseo = (isAllowed, onVerify) => ({
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            if (onVerify) await onVerify();
-            if (!isAllowed()) throw new Error("forbidden");
-            return { agent: { id: agentId, status: "running", background: false, labels: {} } };
-          },
-          timeline: {
-            async refetch() {
-              return {
-                entries: [
-                  { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                  {
-                    turnId: "t1",
-                    seqEnd: 2,
-                    item: {
-                      type: "assistant_message",
-                      messageId: "msg-h1",
-                      text: "Done.\n\n```next-replies\nConfidential next\n```",
-                    },
-                  },
-                ],
-              };
+  const makePaseo = (isAllowed, onVerify) => createPaseo({
+    async refresh() {
+      if (onVerify) await onVerify();
+      if (!isAllowed()) throw new Error("forbidden");
+      return { agent: { id: agentId, status: "running", background: false, labels: {} } };
+    },
+    async refetch() {
+      return {
+        entries: [
+          { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+          {
+            turnId: "t1",
+            seqEnd: 2,
+            item: {
+              type: "assistant_message",
+              messageId: "msg-h1",
+              text: "Done.\n\n```next-replies\nConfidential next\n```",
             },
           },
-        };
-      },
+        ],
+      };
     },
   });
 
@@ -2006,21 +1870,14 @@ test("established subscription stops receiving suggestions once caller loses acc
     },
   );
 
-  const watch = harness.handlers.get(suggestionsWatchSub.name);
+  const { watch } = harness;
   const unsubA = await watch({ agentId }, { paseo: paseoA, push: (ev) => eventsA.push(ev) });
   const unsubB = await watch({ agentId }, { paseo: paseoB, push: (ev) => eventsB.push(ev) });
 
   // Revoke caller A's permission mid-subscription.
   allowA = false;
 
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo: paseoB },
-  );
+  await harness.completeTurn(agentId, "t1", paseoB);
 
   // Caller A must NOT receive the new suggestions; caller B still does.
   assert.deepEqual(
@@ -2038,36 +1895,26 @@ test("established subscription stops receiving suggestions once caller loses acc
       outcome: { kind: "completed" },
     },
     {
-      paseo: {
-        agents: {
-          ref() {
-            return {
-              refresh: async () => ({
-                agent: { id: agentId, status: "idle", background: false, labels: {} },
-              }),
-              timeline: {
-                refetch: async () => ({
-                  entries: [
-                    { turnId: "t2", seqEnd: 3, item: { type: "user_message", text: "Second" } },
-                    {
-                      turnId: "t2",
-                      seqEnd: 4,
-                      item: {
-                        type: "assistant_message",
-                        messageId: "msg-h1-2",
-                        text: "Done.\n\n```next-replies\nStale broadcast\n```",
-                      },
-                    },
-                  ],
-                }),
+      paseo: createPaseo({
+        refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+        refetch: async () => ({
+          entries: [
+            { turnId: "t2", seqEnd: 3, item: { type: "user_message", text: "Second" } },
+            {
+              turnId: "t2",
+              seqEnd: 4,
+              item: {
+                type: "assistant_message",
+                messageId: "msg-h1-2",
+                text: "Done.\n\n```next-replies\nStale broadcast\n```",
               },
-            };
-          },
-        },
-      },
+            },
+          ],
+        }),
+      }),
     },
   );
-  await new Promise((r) => setTimeout(r, 15));
+  await setImmediate();
   await harness.hooks.get("agent.turn.before")({
     agent: { id: agentId, background: false, parentAgentId: null },
   });
@@ -2084,66 +1931,48 @@ test("stale eligibility check from preference refresh cannot exclude agent or wi
   const harness = createHarness();
   const agentId = "agent-stale-elig";
   const events = [];
-  const prefRefreshStarted = createDeferred();
-  const prefRefreshResult = createDeferred();
+  const prefRefreshStarted = Promise.withResolvers();
+  const prefRefreshResult = Promise.withResolvers();
   let watchRefreshCount = 0;
 
-  const watchPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            watchRefreshCount += 1;
-            if (watchRefreshCount === 1) {
-              return Promise.resolve({
-                agent: { id: agentId, status: "running", background: false, labels: {} },
-              });
-            }
-            if (watchRefreshCount === 2) {
-              prefRefreshStarted.resolve();
-              return prefRefreshResult.promise;
-            }
-            return Promise.resolve({
-              agent: { id: agentId, status: "idle", background: false, labels: {} },
-            });
-          },
-          timeline: {
-            refetch: async () => ({ entries: [] }),
-          },
-        };
-      },
+  const watchPaseo = createPaseo({
+    refresh() {
+      watchRefreshCount += 1;
+      if (watchRefreshCount === 1) {
+        return Promise.resolve({
+          agent: { id: agentId, status: "running", background: false, labels: {} },
+        });
+      }
+      if (watchRefreshCount === 2) {
+        prefRefreshStarted.resolve();
+        return prefRefreshResult.promise;
+      }
+      return Promise.resolve({
+        agent: { id: agentId, status: "idle", background: false, labels: {} },
+      });
     },
-  };
+    refetch: async () => ({ entries: [] }),
+  });
 
-  const turnPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t-new", seqEnd: 10, item: { type: "user_message", text: "Go" } },
-                {
-                  turnId: "t-new",
-                  seqEnd: 11,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-fresh",
-                    text: "Done.\n\n```next-replies\nFresh turn\n```",
-                  },
-                },
-              ],
-            }),
+  const turnPaseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t-new", seqEnd: 10, item: { type: "user_message", text: "Go" } },
+        {
+          turnId: "t-new",
+          seqEnd: 11,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-fresh",
+            text: "Done.\n\n```next-replies\nFresh turn\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
+  const unsub = await harness.watch(
     { agentId },
     { paseo: watchPaseo, push: (ev) => events.push(ev) },
   );
@@ -2156,21 +1985,14 @@ test("stale eligibility check from preference refresh cannot exclude agent or wi
   await harness.hooks.get("agent.turn.before")({
     agent: { id: agentId, background: false, parentAgentId: null },
   });
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t-new",
-      outcome: { kind: "completed" },
-    },
-    { paseo: turnPaseo },
-  );
+  await harness.completeTurn(agentId, "t-new", turnPaseo);
   assert.deepEqual(events.at(-1).items, ["Fresh turn"]);
 
   // Stale preference eligibility check finally resolves with background: true -> must be ignored.
   prefRefreshResult.resolve({
     agent: { id: agentId, status: "idle", background: true, labels: {} },
   });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Fresh turn"]);
 
   // Subsequent turn.after must still work (agent was not poisoned into excludedAgents).
@@ -2181,33 +2003,23 @@ test("stale eligibility check from preference refresh cannot exclude agent or wi
       outcome: { kind: "completed" },
     },
     {
-      paseo: {
-        agents: {
-          ref() {
-            return {
-              refresh: async () => ({
-                agent: { id: agentId, status: "idle", background: false, labels: {} },
-              }),
-              timeline: {
-                refetch: async () => ({
-                  entries: [
-                    { turnId: "t-next", seqEnd: 12, item: { type: "user_message", text: "Next" } },
-                    {
-                      turnId: "t-next",
-                      seqEnd: 13,
-                      item: {
-                        type: "assistant_message",
-                        messageId: "msg-next",
-                        text: "Done.\n\n```next-replies\nStill works\n```",
-                      },
-                    },
-                  ],
-                }),
+      paseo: createPaseo({
+        refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+        refetch: async () => ({
+          entries: [
+            { turnId: "t-next", seqEnd: 12, item: { type: "user_message", text: "Next" } },
+            {
+              turnId: "t-next",
+              seqEnd: 13,
+              item: {
+                type: "assistant_message",
+                messageId: "msg-next",
+                text: "Done.\n\n```next-replies\nStill works\n```",
               },
-            };
-          },
-        },
-      },
+            },
+          ],
+        }),
+      }),
     },
   );
   assert.deepEqual(events.at(-1).items, ["Still works"]);
@@ -2220,53 +2032,42 @@ test("first watch interleaving with GenUI preference change still recovers sugge
   const harness = createHarness();
   const agentId = "agent-watch-pref-interleave";
   const events = [];
-  const refreshStarted = createDeferred();
-  const refreshResult = createDeferred();
+  const refreshStarted = Promise.withResolvers();
+  const refreshResult = Promise.withResolvers();
   let timelineFetches = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            refreshStarted.resolve();
-            return refreshResult.promise;
-          },
-          timeline: {
-            async refetch() {
-              timelineFetches += 1;
-              return {
-                entries: [
-                  { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Form" } },
-                  {
-                    turnId: "t1",
-                    seqEnd: 2,
-                    item: {
-                      type: "assistant_message",
-                      messageId: "msg-m3",
-                      text: [
-                        "```ui",
-                        'Card("Q", [Form([Input($a)])])',
-                        "```",
-                        "```next-replies",
-                        "Recovered under updated prefs",
-                        "```",
-                      ].join("\n"),
-                    },
-                  },
-                ],
-              };
+  const paseo = createPaseo({
+    refresh() {
+      refreshStarted.resolve();
+      return refreshResult.promise;
+    },
+    async refetch() {
+      timelineFetches += 1;
+      return {
+        entries: [
+          { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Form" } },
+          {
+            turnId: "t1",
+            seqEnd: 2,
+            item: {
+              type: "assistant_message",
+              messageId: "msg-m3",
+              text: [
+                "```ui",
+                'Card("Q", [Form([Input($a)])])',
+                "```",
+                "```next-replies",
+                "Recovered under updated prefs",
+                "```",
+              ].join("\n"),
             },
           },
-        };
-      },
+        ],
+      };
     },
-  };
+  });
 
-  const watchPromise = harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const watchPromise = harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
   await refreshStarted.promise;
 
   // Toggle genUiAutoYield off BEFORE watch registers in subscribers.
@@ -2276,7 +2077,7 @@ test("first watch interleaving with GenUI preference change still recovers sugge
   });
 
   const unsub = await watchPromise;
-  await new Promise((r) => setTimeout(r, 25));
+  await setImmediate();
 
   assert.equal(timelineFetches, 1);
   assert.deepEqual(events.at(-1).items, ["Recovered under updated prefs"]);
@@ -2290,76 +2091,58 @@ test("when first subscriber disconnects during preference refresh, remaining sub
   const agentId = "agent-m4-fallback";
   const eventsA = [];
   const eventsB = [];
-  const prefCheckAStarted = createDeferred();
-  const prefCheckA = createDeferred();
+  const prefCheckAStarted = Promise.withResolvers();
+  const prefCheckA = Promise.withResolvers();
   let blockPrefCheckA = false;
 
-  const paseoA = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            if (blockPrefCheckA) {
-              blockPrefCheckA = false;
-              prefCheckAStarted.resolve();
-              return prefCheckA.promise;
-            }
-            return Promise.resolve({
-              agent: { id: agentId, status: "idle", background: false, labels: {} },
-            });
-          },
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-m4",
-                    text: "Done.\n\n```next-replies\nNext\n```",
-                  },
-                },
-              ],
-            }),
-          },
-        };
-      },
+  const paseoA = createPaseo({
+    refresh() {
+      if (blockPrefCheckA) {
+        blockPrefCheckA = false;
+        prefCheckAStarted.resolve();
+        return prefCheckA.promise;
+      }
+      return Promise.resolve({
+        agent: { id: agentId, status: "idle", background: false, labels: {} },
+      });
     },
-  };
-
-  const paseoB = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-m4",
-                    text: "Done.\n\n```next-replies\nNext\n```",
-                  },
-                },
-              ],
-            }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-m4",
+            text: "Done.\n\n```next-replies\nNext\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
-  const watch = harness.handlers.get(suggestionsWatchSub.name);
+  const paseoB = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-m4",
+            text: "Done.\n\n```next-replies\nNext\n```",
+          },
+        },
+      ],
+    }),
+  });
+
+  const { watch } = harness;
   const unsubA = await watch({ agentId }, { paseo: paseoA, push: (ev) => eventsA.push(ev) });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   const unsubB = await watch({ agentId }, { paseo: paseoB, push: (ev) => eventsB.push(ev) });
   assert.deepEqual(eventsB.at(-1).items, ["Next"]);
 
@@ -2371,7 +2154,7 @@ test("when first subscriber disconnects during preference refresh, remaining sub
   // Subscriber A disconnects and its in-flight refresh fails.
   unsubA();
   prefCheckA.resolve(null);
-  await new Promise((r) => setTimeout(r, 30));
+  await setImmediate();
 
   // Remaining subscriber B must recover suggestions instead of staying stuck at [].
   assert.deepEqual(eventsB.at(-1).items, ["Next"]);
@@ -2385,52 +2168,34 @@ test("newly excluded agent receives empty payload on first watch and clears stal
   const agentId = "agent-m5-excluded";
   let isBackground = false;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: isBackground, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-m5",
-                    text: "Done.\n\n```next-replies\nCached item\n```",
-                  },
-                },
-              ],
-            }),
+  const paseo = createPaseo({
+    refresh: async () => ({
+      agent: { id: agentId, status: "idle", background: isBackground, labels: {} },
+    }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-m5",
+            text: "Done.\n\n```next-replies\nCached item\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
   // Populate cache while eligible.
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t1", paseo);
 
   // Agent subsequently becomes background (or delegated) before watch attaches.
   isBackground = true;
   const events = [];
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 20));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
 
   assert.equal(events.length, 1);
   assert.deepEqual(events[0].items, []);
@@ -2472,45 +2237,35 @@ test("long turns walk older pages for earlier GenUI Form and conservatively yiel
       },
     },
   ];
-  const makePagedPaseo = (allEntries, { failBefore = false, stallCursor = false, dirs } = {}) => ({
-    agents: {
-      ref() {
+  const makePagedPaseo = (allEntries, { failBefore = false, stallCursor = false, dirs } = {}) => createPaseo({
+    refresh: async () => ({ agent: { id: "paged", status: "idle", background: false, labels: {} } }),
+    refetch: async (query) => {
+      dirs?.push(query.direction);
+      if (query.direction === "tail") {
+        const start = Math.max(0, allEntries.length - query.limit);
         return {
-          refresh: async () => ({
-            agent: { id: "paged", status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async (query) => {
-              dirs?.push(query.direction);
-              if (query.direction === "tail") {
-                const start = Math.max(0, allEntries.length - query.limit);
-                return {
-                  entries: allEntries.slice(start),
-                  hasOlder: start > 0,
-                  startCursor: start,
-                };
-              }
-              if (failBefore) return { error: "timeout" };
-              const end = query.cursor;
-              const start = Math.max(0, end - query.limit);
-              return {
-                entries: allEntries.slice(start, end),
-                hasOlder: start > 0,
-                startCursor: stallCursor ? end : start,
-              };
-            },
-          },
+          entries: allEntries.slice(start),
+          hasOlder: start > 0,
+          startCursor: start,
         };
-      },
+      }
+      if (failBefore) return { error: "timeout" };
+      const end = query.cursor;
+      const start = Math.max(0, end - query.limit);
+      return {
+        entries: allEntries.slice(start, end),
+        hasOlder: start > 0,
+        startCursor: stallCursor ? end : start,
+      };
     },
   });
 
   const events1 = [];
-  const unsub1 = await harness1.handlers.get(suggestionsWatchSub.name)(
+  const unsub1 = await harness1.watch(
     { agentId: agent1 },
     { paseo: makePagedPaseo(all112, { dirs: fetchDirs }), push: (ev) => events1.push(ev) },
   );
-  await new Promise((r) => setTimeout(r, 25));
+  await setImmediate();
   assert.deepEqual(fetchDirs, ["tail", "before", "before", "before"]);
   assert.deepEqual(events1.at(-1).items, []);
   assert.equal(events1.at(-1).attached, true);
@@ -2544,17 +2299,17 @@ test("long turns walk older pages for earlier GenUI Form and conservatively yiel
   ]) {
     const h = createHarness();
     const evs = [];
-    const u = await h.handlers.get(suggestionsWatchSub.name)(
+    const u = await h.watch(
       { agentId: `agent-m6-${label}` },
       { paseo: makePagedPaseo(all260, opts), push: (ev) => evs.push(ev) },
     );
-    await new Promise((r) => setTimeout(r, 25));
+    await setImmediate();
     assert.deepEqual(evs.at(-1).items, [], `Expected conservative yield for ${label}`);
     assert.equal(evs.at(-1).attached, true, `Expected attached preserved for ${label}`);
 
     // Disabling genUiAutoYield lets suggestions through.
     h.setPreferences({ genUiAutoYield: false });
-    await new Promise((r) => setTimeout(r, 25));
+    await setImmediate();
     assert.deepEqual(evs.at(-1).items, ["Conservative yield"], `Expected items when auto-yield off for ${label}`);
     u();
     await h.cleanup();
@@ -2565,94 +2320,44 @@ test("invalid settings subscribe update fails closed and early subscribe wakes c
   // 1. Subscribed invalid state immediately disables prompt injection and clears enabled flag.
   const harness = createHarness();
   const events = [];
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: "agent-l1", status: "running", background: false, labels: {} },
-          }),
-          timeline: { refetch: async () => ({ entries: [] }) },
-        };
-      },
-    },
-  };
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId: "agent-l1" },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const paseo = createPaseo({
+    refresh: async () => ({ agent: { id: "agent-l1", status: "running", background: false, labels: {} } }),
+    refetch: async () => ({ entries: [] }),
+  });
+  const unsub = await harness.watch({ agentId: "agent-l1" }, { paseo, push: (ev) => events.push(ev) });
 
   harness.emitSettingsState({ status: "invalid", revision: "2", error: "malformed settings" });
   assert.equal(events.at(-1).enabled, false);
-  const blockedOpen = await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-l1-open",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-    },
-  });
+  const blockedOpen = await harness.open("agent-l1-open");
   assert.equal(blockedOpen, undefined);
 
   // Recovering to ready re-enables prompt injection.
   harness.emitSettingsState({
     status: "ready",
     revision: "3",
-    values: {
-      enabled: true,
-      showStatusDot: true,
-      genUiAutoYield: true,
-      genUiFollowUpsFallback: true,
-    },
+    values: quickReplySettings.schema.parse({ enabled: true }),
   });
-  const recoveredOpen = await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-l1-open",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-    },
-  });
+  const recoveredOpen = await harness.open("agent-l1-open");
   assert.ok(recoveredOpen?.appendSystemPrompt?.length === 1);
   unsub();
   await harness.cleanup();
 
-  // 2. Slow cold-start read: hook awaiting prefsReady wakes immediately on early subscribe update.
-  const slowRead = createDeferred();
+  // Slow cold-start read: hook awaiting prefsReady wakes immediately on early subscribe update.
+  const slowRead = Promise.withResolvers();
   const harnessSlow = createHarness({ readSettings: () => slowRead.promise });
   let openResolved = false;
-  const openPromise = harnessSlow.hooks
-    .get("agent.open.before")({
-      request: {
-        agentId: "agent-l1-cold",
-        purpose: "interactive",
-        background: false,
-        labels: {},
-        capabilities: { appendSystemPrompt: true },
-        appendSystemPrompt: [],
-      },
-    })
-    .then((res) => {
-      openResolved = true;
-      return res;
-    });
+  const openPromise = harnessSlow.open("agent-l1-cold").then((res) => {
+    openResolved = true;
+    return res;
+  });
 
-  await new Promise((r) => setTimeout(r, 10));
+  await setImmediate();
   assert.equal(openResolved, false);
 
   harnessSlow.emitSettingsState({
     status: "ready",
     revision: "1",
-    values: {
-      enabled: true,
-      showStatusDot: true,
-      genUiAutoYield: true,
-      genUiFollowUpsFallback: true,
-    },
+    values: quickReplySettings.schema.parse({ enabled: true }),
   });
   const opened = await openPromise;
   assert.equal(openResolved, true);
@@ -2662,24 +2367,10 @@ test("invalid settings subscribe update fails closed and early subscribe wakes c
   slowRead.resolve({
     status: "ready",
     revision: "0",
-    values: {
-      enabled: false,
-      showStatusDot: true,
-      genUiAutoYield: true,
-      genUiFollowUpsFallback: true,
-    },
+    values: quickReplySettings.schema.parse({ enabled: false }),
   });
-  await new Promise((r) => setTimeout(r, 10));
-  const stillEnabled = await harnessSlow.hooks.get("agent.open.before")({
-    request: {
-      agentId: "agent-l1-cold-2",
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-    },
-  });
+  await setImmediate();
+  const stillEnabled = await harnessSlow.open("agent-l1-cold-2");
   assert.ok(stillEnabled?.appendSystemPrompt?.length === 1);
   await harnessSlow.cleanup();
 });
@@ -2688,58 +2379,42 @@ test("stale first watch verification after close/reopen re-checks access and ine
   // 1. watch -> close -> reopened same ID produces Private -> stale watch resolves -> re-check denies access.
   const harness = createHarness();
   const agentId = "agent-h01-reopen";
-  const oldRefreshStarted = createDeferred();
-  const oldFirstRefresh = createDeferred();
+  const oldRefreshStarted = Promise.withResolvers();
+  const oldFirstRefresh = Promise.withResolvers();
   let oldRefreshCalls = 0;
 
-  const oldCallerPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            oldRefreshCalls += 1;
-            if (oldRefreshCalls === 1) {
-              oldRefreshStarted.resolve();
-              return oldFirstRefresh.promise;
-            }
-            return Promise.reject(new Error("forbidden"));
-          },
-          timeline: { refetch: async () => ({ entries: [] }) },
-        };
-      },
+  const oldCallerPaseo = createPaseo({
+    refresh() {
+      oldRefreshCalls += 1;
+      if (oldRefreshCalls === 1) {
+        oldRefreshStarted.resolve();
+        return oldFirstRefresh.promise;
+      }
+      return Promise.reject(new Error("forbidden"));
     },
-  };
+    refetch: async () => ({ entries: [] }),
+  });
 
-  const newSessionPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t-new", seqEnd: 1, item: { type: "user_message", text: "Secret" } },
-                {
-                  turnId: "t-new",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-private",
-                    text: "Done.\n\n```next-replies\nPrivate\n```",
-                  },
-                },
-              ],
-            }),
+  const newSessionPaseo = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t-new", seqEnd: 1, item: { type: "user_message", text: "Secret" } },
+        {
+          turnId: "t-new",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-private",
+            text: "Done.\n\n```next-replies\nPrivate\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
   const oldEvents = [];
-  const oldWatch = harness.handlers.get(suggestionsWatchSub.name)(
+  const oldWatch = harness.watch(
     { agentId },
     { paseo: oldCallerPaseo, push: (ev) => oldEvents.push(ev) },
   );
@@ -2749,14 +2424,7 @@ test("stale first watch verification after close/reopen re-checks access and ine
   await harness.hooks.get("agent.close.after")({
     agent: { id: agentId, background: false, parentAgentId: null },
   });
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t-new",
-      outcome: { kind: "completed" },
-    },
-    { paseo: newSessionPaseo },
-  );
+  await harness.completeTurn(agentId, "t-new", newSessionPaseo);
 
   // Old watch resolves with previously valid snapshot -> must re-verify and reject.
   oldFirstRefresh.resolve({
@@ -2770,65 +2438,42 @@ test("stale first watch verification after close/reopen re-checks access and ine
   // 2. Delayed first watch returns background: true after token changed -> initial payload must be empty.
   const harness2 = createHarness();
   const agent2 = "agent-h01-bg";
-  const bgRefreshStarted = createDeferred();
-  const bgRefresh = createDeferred();
-  const bgPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            bgRefreshStarted.resolve();
-            return bgRefresh.promise;
-          },
-          timeline: { refetch: async () => ({ entries: [] }) },
-        };
-      },
+  const bgRefreshStarted = Promise.withResolvers();
+  const bgRefresh = Promise.withResolvers();
+  const bgPaseo = createPaseo({
+    refresh() {
+      bgRefreshStarted.resolve();
+      return bgRefresh.promise;
     },
-  };
-  const normalPaseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agent2, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-priv2",
-                    text: "Done.\n\n```next-replies\nPrivate\n```",
-                  },
-                },
-              ],
-            }),
+    refetch: async () => ({ entries: [] }),
+  });
+  const normalPaseo = createPaseo({
+    refresh: async () => ({ agent: { id: agent2, status: "idle", background: false, labels: {} } }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-priv2",
+            text: "Done.\n\n```next-replies\nPrivate\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
   const bgEvents = [];
-  const bgWatch = harness2.handlers.get(suggestionsWatchSub.name)(
+  const bgWatch = harness2.watch(
     { agentId: agent2 },
     { paseo: bgPaseo, push: (ev) => bgEvents.push(ev) },
   );
   await bgRefreshStarted.promise;
 
   // Token changes while bgWatch is waiting, and cache is populated.
-  await harness2.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agent2, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo: normalPaseo },
-  );
+  await harness2.completeTurn(agent2, "t1", normalPaseo);
 
   // Even when re-checked, caller sees background: true -> initial payload must be sanitized empty.
   bgRefresh.resolve({
@@ -2846,59 +2491,41 @@ test("revoked subscriber never receives attached: true via interleaved preferenc
   const agentId = "agent-m01-attached-leak";
   const events = [];
   let allow = true;
-  const openVerifyStarted = createDeferred();
-  const openVerify = createDeferred();
+  const openVerifyStarted = Promise.withResolvers();
+  const openVerify = Promise.withResolvers();
   let callCount = 0;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            callCount += 1;
-            if (callCount === 1) {
-              return Promise.resolve({
-                agent: { id: agentId, status: "running", background: false, labels: {} },
-              });
-            }
-            if (callCount === 2) {
-              openVerifyStarted.resolve();
-              return openVerify.promise;
-            }
-            if (!allow) return Promise.reject(new Error("forbidden"));
-            return Promise.resolve({
-              agent: { id: agentId, status: "running", background: false, labels: {} },
-            });
-          },
-          timeline: { refetch: async () => ({ entries: [] }) },
-        };
-      },
+  const paseo = createPaseo({
+    refresh() {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve({
+          agent: { id: agentId, status: "running", background: false, labels: {} },
+        });
+      }
+      if (callCount === 2) {
+        openVerifyStarted.resolve();
+        return openVerify.promise;
+      }
+      if (!allow) return Promise.reject(new Error("forbidden"));
+      return Promise.resolve({
+        agent: { id: agentId, status: "running", background: false, labels: {} },
+      });
     },
-  };
+    refetch: async () => ({ entries: [] }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
   assert.equal(events.at(-1).attached, false);
 
   // Revoke access, then trigger agent.open.before (markAttached) and toggle showStatusDot before it settles.
   allow = false;
-  await harness.hooks.get("agent.open.before")({
-    request: {
-      agentId,
-      purpose: "interactive",
-      background: false,
-      labels: {},
-      capabilities: { appendSystemPrompt: true },
-      appendSystemPrompt: [],
-    },
-  });
+  await harness.open(agentId);
   await openVerifyStarted.promise;
 
   harness.setPreferences({ showStatusDot: false });
   openVerify.resolve(null);
-  await new Promise((r) => setTimeout(r, 25));
+  await setImmediate();
 
   assert.equal(
     events.some((ev) => ev.attached === true),
@@ -2912,53 +2539,42 @@ test("stale broadcast verification failure cannot prune a re-validated subscribe
   const harness = createHarness();
   const agentId = "agent-m02-stale-prune";
   const events = [];
-  const firstPrefVerifyStarted = createDeferred();
-  const firstPrefVerify = createDeferred();
+  const firstPrefVerifyStarted = Promise.withResolvers();
+  const firstPrefVerify = Promise.withResolvers();
   let mode = "ok";
   let interceptFirstPref = false;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            if (interceptFirstPref) {
-              interceptFirstPref = false;
-              firstPrefVerifyStarted.resolve();
-              return firstPrefVerify.promise;
-            }
-            if (mode === "denied") return Promise.reject(new Error("forbidden"));
-            if (mode === "transient") return Promise.reject(new Error("network timeout"));
-            return Promise.resolve({
-              agent: { id: agentId, status: "idle", background: false, labels: {} },
-            });
-          },
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-m02",
-                    text: "Done.\n\n```next-replies\nPrivate\n```",
-                  },
-                },
-              ],
-            }),
-          },
-        };
-      },
+  const paseo = createPaseo({
+    refresh() {
+      if (interceptFirstPref) {
+        interceptFirstPref = false;
+        firstPrefVerifyStarted.resolve();
+        return firstPrefVerify.promise;
+      }
+      if (mode === "denied") return Promise.reject(new Error("forbidden"));
+      if (mode === "transient") return Promise.reject(new Error("network timeout"));
+      return Promise.resolve({
+        agent: { id: agentId, status: "idle", background: false, labels: {} },
+      });
     },
-  };
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-m02",
+            text: "Done.\n\n```next-replies\nPrivate\n```",
+          },
+        },
+      ],
+    }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 25));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   // 1. Broadcast #1 verification hangs; Broadcast #2 succeeds; Broadcast #1 later fails -> must NOT prune.
@@ -2967,12 +2583,12 @@ test("stale broadcast verification failure cannot prune a re-validated subscribe
   await firstPrefVerifyStarted.promise;
 
   harness.setPreferences({ showStatusDot: true });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(events.at(-1).showStatusDot, true);
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   firstPrefVerify.resolve(null);
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
 
   // Subscriber must still be alive and receive subsequent turn.before clear.
   await harness.hooks.get("agent.turn.before")({
@@ -2981,40 +2597,33 @@ test("stale broadcast verification failure cannot prune a re-validated subscribe
   assert.deepEqual(events.at(-1).items, []);
 
   // Repopulate suggestions, then simulate transient error (must block without pruning) vs explicit denial (clears & prunes).
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t1", paseo);
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   mode = "transient";
   const countBeforeTransient = events.length;
   harness.setPreferences({ showStatusDot: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(events.length, countBeforeTransient);
 
   // Recovers once transient error clears.
   mode = "ok";
   harness.setPreferences({ showStatusDot: true });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(events.at(-1).showStatusDot, true);
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   // Explicit access denial sends a sanitized clearing payload to wipe stale UI, then prunes subscriber.
   mode = "denied";
   harness.setPreferences({ showStatusDot: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, []);
   assert.equal(events.at(-1).attached, false);
 
   const countAfterRevoke = events.length;
   mode = "ok";
   harness.setPreferences({ showStatusDot: true });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(events.length, countAfterRevoke);
 
   unsub();
@@ -3027,45 +2636,34 @@ test("broadcast re-checks isEligibleAgent on fresh snapshot when agent becomes b
   const events = [];
   let isBackground = false;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: isBackground, labels: {} },
-          }),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-m03",
-                    text: "Done.\n\n```next-replies\nPrivate\n```",
-                  },
-                },
-              ],
-            }),
+  const paseo = createPaseo({
+    refresh: async () => ({
+      agent: { id: agentId, status: "idle", background: isBackground, labels: {} },
+    }),
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-m03",
+            text: "Done.\n\n```next-replies\nPrivate\n```",
           },
-        };
-      },
-    },
-  };
+        },
+      ],
+    }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 25));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   // Agent becomes background; toggling showStatusDot must block Private and broadcast sanitized clear.
   isBackground = true;
   harness.setPreferences({ showStatusDot: false });
-  await new Promise((r) => setTimeout(r, 25));
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, []);
   assert.equal(events.at(-1).attached, false);
   assert.equal(events.at(-1).showStatusDot, false);
@@ -3079,8 +2677,8 @@ test("preference refresh falls back to remaining subscriber when first disconnec
   const harnessA = createHarness();
   const agentA = "agent-m04-a";
   const eventsB1 = [];
-  const checkAStarted = createDeferred();
-  const checkA = createDeferred();
+  const checkAStarted = Promise.withResolvers();
+  const checkA = Promise.withResolvers();
   let blockA = false;
 
   const makeEntries = () => ({
@@ -3098,42 +2696,28 @@ test("preference refresh falls back to remaining subscriber when first disconnec
     ],
   });
 
-  const paseoA1 = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            if (blockA) {
-              blockA = false;
-              checkAStarted.resolve();
-              return checkA.promise;
-            }
-            return Promise.resolve({
-              agent: { id: agentA, status: "running", background: false, labels: {} },
-            });
-          },
-          timeline: { refetch: async () => makeEntries() },
-        };
-      },
+  const paseoA1 = createPaseo({
+    refresh() {
+      if (blockA) {
+        blockA = false;
+        checkAStarted.resolve();
+        return checkA.promise;
+      }
+      return Promise.resolve({
+        agent: { id: agentA, status: "running", background: false, labels: {} },
+      });
     },
-  };
-  const paseoB1 = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentA, status: "idle", background: false, labels: {} },
-          }),
-          timeline: { refetch: async () => makeEntries() },
-        };
-      },
-    },
-  };
+    refetch: async () => makeEntries(),
+  });
+  const paseoB1 = createPaseo({
+    refresh: async () => ({ agent: { id: agentA, status: "idle", background: false, labels: {} } }),
+    refetch: async () => makeEntries(),
+  });
 
-  const watchA = harnessA.handlers.get(suggestionsWatchSub.name);
+  const watchA = harnessA.watch;
   const unsubA1 = await watchA({ agentId: agentA }, { paseo: paseoA1, push() {} });
   const unsubB1 = await watchA({ agentId: agentA }, { paseo: paseoB1, push: (ev) => eventsB1.push(ev) });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
 
   blockA = true;
   harnessA.setPreferences({ genUiAutoYield: false });
@@ -3142,7 +2726,7 @@ test("preference refresh falls back to remaining subscriber when first disconnec
   // A disconnects, then its stale refresh resolves as running -> must ignore A and check B.
   unsubA1();
   checkA.resolve({ agent: { id: agentA, status: "running", background: false, labels: {} } });
-  await new Promise((r) => setTimeout(r, 30));
+  await setImmediate();
   assert.deepEqual(eventsB1.at(-1).items, ["Recovered B"]);
   unsubB1();
   await harnessA.cleanup();
@@ -3151,47 +2735,29 @@ test("preference refresh falls back to remaining subscriber when first disconnec
   const harnessB = createHarness();
   const agentB = "agent-m04-b";
   const eventsB2 = [];
-  const fetchAStarted = createDeferred();
-  const fetchA = createDeferred();
+  const fetchAStarted = Promise.withResolvers();
+  const fetchA = Promise.withResolvers();
   let interceptFetchA = false;
 
-  const paseoA2 = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentB, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch() {
-              if (interceptFetchA) {
-                interceptFetchA = false;
-                fetchAStarted.resolve();
-                return fetchA.promise;
-              }
-              return Promise.resolve(makeEntries());
-            },
-          },
-        };
-      },
+  const paseoA2 = createPaseo({
+    refresh: async () => ({ agent: { id: agentB, status: "idle", background: false, labels: {} } }),
+    refetch() {
+      if (interceptFetchA) {
+        interceptFetchA = false;
+        fetchAStarted.resolve();
+        return fetchA.promise;
+      }
+      return Promise.resolve(makeEntries());
     },
-  };
-  const paseoB2 = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentB, status: "idle", background: false, labels: {} },
-          }),
-          timeline: { refetch: async () => makeEntries() },
-        };
-      },
-    },
-  };
+  });
+  const paseoB2 = createPaseo({
+    refresh: async () => ({ agent: { id: agentB, status: "idle", background: false, labels: {} } }),
+    refetch: async () => makeEntries(),
+  });
 
-  const watchB = harnessB.handlers.get(suggestionsWatchSub.name);
+  const watchB = harnessB.watch;
   const unsubA2 = await watchB({ agentId: agentB }, { paseo: paseoA2, push() {} });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   const unsubB2 = await watchB({ agentId: agentB }, { paseo: paseoB2, push: (ev) => eventsB2.push(ev) });
   assert.deepEqual(eventsB2.at(-1).items, ["Recovered B"]);
 
@@ -3202,77 +2768,73 @@ test("preference refresh falls back to remaining subscriber when first disconnec
   // A disconnects mid-timeline fetch and returns an error -> B must recover.
   unsubA2();
   fetchA.resolve({ error: "disconnected" });
-  await new Promise((r) => setTimeout(r, 35));
+  await setImmediate();
   assert.deepEqual(eventsB2.at(-1).items, ["Recovered B"]);
   unsubB2();
   await harnessB.cleanup();
 });
 
-test("monotonic broadcast versions prevent stale pre-close broadcast from colliding after agent reopen", async () => {
+test("idle runtime cleanup retains suggestions and invalidates pre-close broadcasts across turns", async () => {
   const harness = createHarness();
   const agentId = "agent-l01-reopen-seq";
   const events = [];
-  const staleBroadcastStarted = createDeferred();
-  const staleBroadcast = createDeferred();
+  const staleBroadcastStarted = Promise.withResolvers();
+  const staleBroadcast = Promise.withResolvers();
   let interceptFirstBroadcast = false;
+  let status = "idle";
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            if (interceptFirstBroadcast) {
-              interceptFirstBroadcast = false;
-              staleBroadcastStarted.resolve();
-              return staleBroadcast.promise;
-            }
-            return Promise.resolve({
-              agent: { id: agentId, status: "idle", background: false, labels: {} },
-            });
-          },
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-old",
-                    text: "Done.\n\n```next-replies\nOld session\n```",
-                  },
-                },
-              ],
-            }),
-          },
-        };
-      },
+  const paseo = createPaseo({
+    refresh() {
+      if (interceptFirstBroadcast) {
+        interceptFirstBroadcast = false;
+        staleBroadcastStarted.resolve();
+        return staleBroadcast.promise;
+      }
+      return Promise.resolve({
+        agent: { id: agentId, status, background: false, labels: {} },
+      });
     },
-  };
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-old",
+            text: "Done.\n\n```next-replies\nOld session\n```",
+          },
+        },
+      ],
+    }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 20));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Old session"]);
 
-  // Trigger a broadcast whose access check hangs, then close and clear agent state.
+  // A pending access check from before cleanup must not restore the old turn.
   interceptFirstBroadcast = true;
   harness.setPreferences({ showStatusDot: false });
   await staleBroadcastStarted.promise;
 
-  await harness.hooks.get("agent.close.after")({
-    agent: { id: agentId, background: false, parentAgentId: null },
-  });
+  const agent = { id: agentId, background: false, parentAgentId: null };
+  status = "closed";
+  await harness.hooks.get("agent.close.after")({ agent });
+  assert.deepEqual(events.at(-1).items, ["Old session"]);
+  assert.equal(events.at(-1).attached, true);
+  assert.equal(events.at(-1).showStatusDot, false);
+
+  status = "running";
+  await harness.hooks.get("agent.turn.before")({ agent, turnId: "t2" });
   assert.deepEqual(events.at(-1).items, []);
 
   // Resolve the old broadcast verification -> monotonic sequence mismatch drops it.
   staleBroadcast.resolve({
     agent: { id: agentId, status: "idle", background: false, labels: {} },
   });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, []);
 
   unsub();
@@ -3283,51 +2845,36 @@ test("revoking access while sensitive initial push is in flight queues a sanitiz
   const harness = createHarness();
   const agentId = "agent-mr2-01";
   const events = [];
-  const initialPushStarted = createDeferred();
-  const initialPushRelease = createDeferred();
+  const initialPushStarted = Promise.withResolvers();
+  const initialPushRelease = Promise.withResolvers();
   let allow = true;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            if (!allow) throw new Error("forbidden");
-            return { agent: { id: agentId, status: "idle", background: false, labels: {} } };
-          },
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-mr2-01",
-                    text: "Done.\n\n```next-replies\nPrivate\n```",
-                  },
-                },
-              ],
-            }),
-          },
-        };
-      },
+  const paseo = createPaseo({
+    async refresh() {
+      if (!allow) throw new Error("forbidden");
+      return { agent: { id: agentId, status: "idle", background: false, labels: {} } };
     },
-  };
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-mr2-01",
+            text: "Done.\n\n```next-replies\nPrivate\n```",
+          },
+        },
+      ],
+    }),
+  });
 
   // Populate cache first.
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t1",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t1", paseo);
 
   let firstPush = true;
-  const watchPromise = harness.handlers.get(suggestionsWatchSub.name)(
+  const watchPromise = harness.watch(
     { agentId },
     {
       paseo,
@@ -3346,12 +2893,12 @@ test("revoking access while sensitive initial push is in flight queues a sanitiz
   // Revoke access while initial sensitive push is still in flight, then trigger preference broadcast.
   allow = false;
   harness.setPreferences({ showStatusDot: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
 
   // Release initial push -> sanitized clear must be delivered strictly after it.
   initialPushRelease.resolve();
   const unsub = await watchPromise;
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
 
   assert.equal(events.length, 2);
   assert.deepEqual(events[0].items, ["Private"]);
@@ -3366,50 +2913,39 @@ test("stale denial from preference recovery cannot prune a subscriber re-validat
   const harness = createHarness();
   const agentId = "agent-mr2-02";
   const events = [];
-  const prefVerifyStarted = createDeferred();
-  const prefVerify = createDeferred();
+  const prefVerifyStarted = Promise.withResolvers();
+  const prefVerify = Promise.withResolvers();
   let interceptPrefVerify = false;
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          refresh() {
-            if (interceptPrefVerify) {
-              interceptPrefVerify = false;
-              prefVerifyStarted.resolve();
-              return prefVerify.promise;
-            }
-            return Promise.resolve({
-              agent: { id: agentId, status: "idle", background: false, labels: {} },
-            });
-          },
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
-                {
-                  turnId: "t1",
-                  seqEnd: 2,
-                  item: {
-                    type: "assistant_message",
-                    messageId: "msg-mr2-02",
-                    text: "Done.\n\n```next-replies\nPrivate\n```",
-                  },
-                },
-              ],
-            }),
-          },
-        };
-      },
+  const paseo = createPaseo({
+    refresh() {
+      if (interceptPrefVerify) {
+        interceptPrefVerify = false;
+        prefVerifyStarted.resolve();
+        return prefVerify.promise;
+      }
+      return Promise.resolve({
+        agent: { id: agentId, status: "idle", background: false, labels: {} },
+      });
     },
-  };
+    refetch: async () => ({
+      entries: [
+        { turnId: "t1", seqEnd: 1, item: { type: "user_message", text: "Hi" } },
+        {
+          turnId: "t1",
+          seqEnd: 2,
+          item: {
+            type: "assistant_message",
+            messageId: "msg-mr2-02",
+            text: "Done.\n\n```next-replies\nPrivate\n```",
+          },
+        },
+      ],
+    }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 25));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   // Toggle GenUI preference -> preference recovery check hangs.
@@ -3419,16 +2955,16 @@ test("stale denial from preference recovery cannot prune a subscriber re-validat
 
   // Toggle showStatusDot -> newer broadcast verifies successfully on the same subscriber.
   harness.setPreferences({ showStatusDot: false });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(events.at(-1).showStatusDot, false);
 
   // Earlier preference recovery verification now resolves as denied -> must be ignored.
   prefVerify.resolve(null);
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
 
   // Subscriber must remain alive and receive subsequent preference updates.
   harness.setPreferences({ showStatusDot: true });
-  await new Promise((r) => setTimeout(r, 20));
+  await setImmediate();
   assert.equal(events.at(-1).showStatusDot, true);
   assert.equal(events.at(-1).attached, true);
 
@@ -3454,25 +2990,16 @@ test("transient verification error during turn.before still clears prior-turn su
     },
   ];
 
-  const paseo = {
-    agents: {
-      ref() {
-        return {
-          async refresh() {
-            if (failTransient) throw new Error("network timeout");
-            return { agent: { id: agentId, status: "idle", background: false, labels: {} } };
-          },
-          timeline: { refetch: async () => ({ entries: turnEntries }) },
-        };
-      },
+  const paseo = createPaseo({
+    async refresh() {
+      if (failTransient) throw new Error("network timeout");
+      return { agent: { id: agentId, status: "idle", background: false, labels: {} } };
     },
-  };
+    refetch: async () => ({ entries: turnEntries }),
+  });
 
-  const unsub = await harness.handlers.get(suggestionsWatchSub.name)(
-    { agentId },
-    { paseo, push: (ev) => events.push(ev) },
-  );
-  await new Promise((r) => setTimeout(r, 25));
+  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+  await setImmediate();
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   // Transient error happens during turn.before clearing broadcast.
@@ -3492,14 +3019,7 @@ test("transient verification error during turn.before still clears prior-turn su
       item: { type: "assistant_message", messageId: "msg-t2", text: "Just ok." },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t2",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t2", paseo);
   assert.deepEqual(events.at(-1).items, []);
 
   // Later turn with fresh suggestions is delivered because subscription was NOT pruned.
@@ -3515,14 +3035,7 @@ test("transient verification error during turn.before still clears prior-turn su
       },
     },
   ];
-  await harness.hooks.get("agent.turn.after")(
-    {
-      agent: { id: agentId, background: false, parentAgentId: null },
-      turnId: "t3",
-      outcome: { kind: "completed" },
-    },
-    { paseo },
-  );
+  await harness.completeTurn(agentId, "t3", paseo);
   assert.deepEqual(events.at(-1).items, ["Fresh turn 3"]);
 
   unsub();
@@ -3533,8 +3046,8 @@ test("when first subscriber fails on older-page lookback during preference refre
   const harness = createHarness();
   const agentId = "agent-mr2-04";
   const eventsB = [];
-  const beforeAStarted = createDeferred();
-  const beforeAResult = createDeferred();
+  const beforeAStarted = Promise.withResolvers();
+  const beforeAResult = Promise.withResolvers();
   let failBeforeA = false;
   let bTimelineCalls = 0;
 
@@ -3558,55 +3071,35 @@ test("when first subscriber fails on older-page lookback during preference refre
     { turnId: "t-long", seqEnd: 9, item: { type: "user_message", text: "Start long turn" } },
   ];
 
-  const paseoA = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch(query) {
-              if (query.direction === "tail") {
-                return Promise.resolve({ entries: tailEntries, hasOlder: true, startCursor: 10 });
-              }
-              if (failBeforeA) {
-                failBeforeA = false;
-                beforeAStarted.resolve();
-                return beforeAResult.promise;
-              }
-              return Promise.resolve({ entries: olderEntries, hasOlder: false, startCursor: 9 });
-            },
-          },
-        };
-      },
+  const paseoA = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch(query) {
+      if (query.direction === "tail") {
+        return Promise.resolve({ entries: tailEntries, hasOlder: true, startCursor: 10 });
+      }
+      if (failBeforeA) {
+        failBeforeA = false;
+        beforeAStarted.resolve();
+        return beforeAResult.promise;
+      }
+      return Promise.resolve({ entries: olderEntries, hasOlder: false, startCursor: 9 });
     },
-  };
+  });
 
-  const paseoB = {
-    agents: {
-      ref() {
-        return {
-          refresh: async () => ({
-            agent: { id: agentId, status: "idle", background: false, labels: {} },
-          }),
-          timeline: {
-            refetch: async (query) => {
-              bTimelineCalls += 1;
-              if (query.direction === "tail") {
-                return { entries: tailEntries, hasOlder: true, startCursor: 10 };
-              }
-              return { entries: olderEntries, hasOlder: false, startCursor: 9 };
-            },
-          },
-        };
-      },
+  const paseoB = createPaseo({
+    refresh: async () => ({ agent: { id: agentId, status: "idle", background: false, labels: {} } }),
+    refetch: async (query) => {
+      bTimelineCalls += 1;
+      if (query.direction === "tail") {
+        return { entries: tailEntries, hasOlder: true, startCursor: 10 };
+      }
+      return { entries: olderEntries, hasOlder: false, startCursor: 9 };
     },
-  };
+  });
 
-  const watch = harness.handlers.get(suggestionsWatchSub.name);
+  const { watch } = harness;
   const unsubA = await watch({ agentId }, { paseo: paseoA, push() {} });
-  await new Promise((r) => setTimeout(r, 25));
+  await setImmediate();
   const unsubB = await watch({ agentId }, { paseo: paseoB, push: (ev) => eventsB.push(ev) });
   assert.deepEqual(eventsB.at(-1).items, ["Long turn ok"]);
 
@@ -3618,7 +3111,7 @@ test("when first subscriber fails on older-page lookback during preference refre
   // Subscriber A disconnects mid-before-page fetch and returns an error -> must fall back to B.
   unsubA();
   beforeAResult.resolve({ error: "disconnected" });
-  await new Promise((r) => setTimeout(r, 40));
+  await setImmediate();
 
   assert.ok(bTimelineCalls >= 2, `Expected subscriber B to run tail+before lookback, got ${bTimelineCalls}`);
   assert.deepEqual(eventsB.at(-1).items, ["Long turn ok"]);

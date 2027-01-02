@@ -36,6 +36,12 @@ test("matches fence language case-insensitively", () => {
   assert.deepEqual(extractReplies(mdMixed), ["Deploy staging"]);
 });
 
+test("reply fences require CommonMark indentation and a matching closing marker", () => {
+  assert.deepEqual(extractReplies("    ```next-replies\nIndented example\n    ```"), []);
+  assert.deepEqual(extractReplies("~~~next-replies\nWrong marker\n```"), []);
+  assert.deepEqual(extractReplies("   ~~~next-replies\r\nContinue\r\n~~~~\r\n  "), ["Continue"]);
+});
+
 test("cleans list bullets, numbering, quotes, and deduplicates", () => {
   const md = [
     "Summary.",
@@ -128,6 +134,7 @@ test("filters out secret-like tokens, destructive shell commands, bidi controls,
     "rm temp.log && grep -r pattern src",
   ]);
   assert.deepEqual(parseCandidateLines("rm -- -rf"), ["rm -- -rf"]);
+  assert.deepEqual(parseCandidateLines("rm -- -rf && rm -r ./build"), []);
 });
 
 test("parseCandidateLines matches extractReplies filtering rules", () => {

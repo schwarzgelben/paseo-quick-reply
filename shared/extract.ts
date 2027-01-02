@@ -1,3 +1,5 @@
+import { scanFences } from "./fences.ts";
+
 export const FENCE_LANG = "next-replies";
 export const MAX_SUGGESTIONS = 3;
 export const MAX_SUGGESTION_LEN = 120;
@@ -19,26 +21,7 @@ const SECRET_RE =
   /(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{16,}|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[A-Za-z0-9-]{16,})\b)/i;
 
 const RECURSIVE_RM_FLAG_RE = /^(?:-[A-Za-z]*r[A-Za-z]*|--recursive)$/i;
-const PROSE_TOKEN_BOUNDARY_CHARS = new Set([
-  "`",
-  "：",
-  "，",
-  "。",
-  "、",
-  "；",
-  "！",
-  "？",
-  "（",
-  "）",
-  "【",
-  "】",
-  "「",
-  "」",
-  "『",
-  "』",
-  "“",
-  "”",
-]);
+const PROSE_TOKEN_BOUNDARY_CHARS = new Set("`：，。、；！？（）【】「」『』“”");
 
 function isAsciiLetter(ch: string | undefined): boolean {
   return ch !== undefined && ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z"));
@@ -68,12 +51,10 @@ function isIntraWordApostrophe(text: string, idx: number): boolean {
  * filenames (`rm ./目录，副本 -rf`), without cross-command false positives
  * (`rm temp.log && grep -r pattern`).
  */
-function hasDangerousRmCommand(text: string, depth = 0): boolean {
-  if (!text) return false;
-
-  const segments: string[][] = [];
+function hasDangerousRmCommand(text: string, depth: number): boolean {
   const nestedQuoted: string[] = [];
-  let tokens: string[] = [];
+  let afterRm = false;
+  let recursiveRm = false;
   let current = "";
   let hasToken = false;
   let quote: "'" | '"' | null = null;
@@ -85,7 +66,10 @@ function hasDangerousRmCommand(text: string, depth = 0): boolean {
     if (expectRedirectTarget) {
       expectRedirectTarget = false;
     } else {
-      tokens.push(current);
+      const command = current.slice(current.lastIndexOf("/") + 1).toLowerCase();
+      if (command === "rm") afterRm = true;
+      if (current === "--") afterRm = false;
+      if (afterRm && RECURSIVE_RM_FLAG_RE.test(current)) recursiveRm = true;
     }
     current = "";
     hasToken = false;
@@ -93,10 +77,7 @@ function hasDangerousRmCommand(text: string, depth = 0): boolean {
   const flushSegment = () => {
     flushToken();
     expectRedirectTarget = false;
-    if (tokens.length > 0) {
-      segments.push(tokens);
-      tokens = [];
-    }
+    afterRm = false;
   };
 
   for (let i = 0; i < text.length; i += 1) {
@@ -173,24 +154,7 @@ function hasDangerousRmCommand(text: string, depth = 0): boolean {
   }
   flushSegment();
 
-  for (const segment of segments) {
-    for (let i = 0; i < segment.length; i += 1) {
-      const cmd = segment[i]!;
-      const base = cmd.includes("/") ? cmd.slice(cmd.lastIndexOf("/") + 1) : cmd;
-      if (base.toLowerCase() !== "rm") continue;
-      for (let j = i + 1; j < segment.length; j += 1) {
-        const arg = segment[j]!;
-        if (arg === "--") break;
-        if (RECURSIVE_RM_FLAG_RE.test(arg)) return true;
-      }
-    }
-  }
-
-  for (const nested of nestedQuoted) {
-    if (hasDangerousRmCommand(nested, depth + 1)) return true;
-  }
-
-  return false;
+  return recursiveRm || nestedQuoted.some((nested) => hasDangerousRmCommand(nested, depth + 1));
 }
 
 const DANGEROUS_SHELL_RE =
@@ -226,7 +190,7 @@ function sanitizeCandidate(raw: string): string | null {
   const cleaned = stripOuterQuotes(stripListPrefix(raw)).replace(/\s+/g, " ").trim();
   if (!cleaned || cleaned.length > MAX_SUGGESTION_LEN) return null;
   if (CONTROL_RE.test(cleaned)) return null;
-  if (SECRET_RE.test(cleaned) || hasDangerousRmCommand(cleaned) || DANGEROUS_SHELL_RE.test(cleaned)) {
+  if (SECRET_RE.test(cleaned) || hasDangerousRmCommand(cleaned, 0) || DANGEROUS_SHELL_RE.test(cleaned)) {
     return null;
   }
   return cleaned;
@@ -249,7 +213,7 @@ export function sanitizeCandidates(candidates: readonly string[]): string[] {
 
 export function parseCandidateLines(code: string): string[] {
   if (!code) return [];
-  return sanitizeCandidates(code.replace(/\r\n?/g, "\n").split("\n"));
+  return sanitizeCandidates(code.split(/\r\n?|\n/));
 }
 
 const PARTIAL_CLOSING_FENCE_RE = /^[ \t]*(?:`{1,2}|~{1,2})[ \t]*$/;
@@ -259,7 +223,7 @@ const PARTIAL_CLOSING_FENCE_RE = /^[ \t]*(?:`{1,2}|~{1,2})[ \t]*$/;
  * streaming/typewriter-revealed suggestion block (including a partial closing fence).
  */
 export function isHideableUnclosedBlock(code: string): boolean {
-  const lines = code.replace(/\r\n?/g, "\n").split("\n");
+  const lines = code.split(/\r\n?|\n/);
   while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") {
     lines.pop();
   }
@@ -267,62 +231,20 @@ export function isHideableUnclosedBlock(code: string): boolean {
     lines.pop();
   }
   const nonEmpty = lines.filter((line) => line.trim() !== "");
-  if (nonEmpty.length === 0) return true;
   if (nonEmpty.length > MAX_SUGGESTIONS) return false;
   return nonEmpty.every((line) => sanitizeCandidate(line) !== null);
 }
 
-/**
- * Extracts 1-3 candidate replies from a trailing fenced ```next-replies block.
- * Tracks CommonMark fence length and character so examples inside wider outer
- * fences are ignored, and ignores blocks that are not at the end of the reply.
- */
 export function extractReplies(markdown: string): string[] {
   if (!markdown || !markdown.toLowerCase().includes(FENCE_LANG)) return [];
 
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-  let activeLang = "";
-  let blockStart = -1;
-  let lastBlock: { lang: string; lines: string[]; endLine: number } | null = null;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (fenceChar === null) {
-      const open = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
-      if (!open) continue;
-      const marker = open[1]!;
-      const info = open[2]!.trim();
-      if (marker[0] === "`" && info.includes("`")) continue;
-      fenceChar = marker[0] as "`" | "~";
-      fenceLen = marker.length;
-      activeLang = info.split(/\s+/)[0]?.toLowerCase() ?? "";
-      blockStart = i + 1;
-      continue;
-    }
-
-    const close = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
-    if (close.test(line)) {
-      lastBlock = {
-        lang: activeLang,
-        lines: lines.slice(blockStart, i),
-        endLine: i,
-      };
-      fenceChar = null;
-      fenceLen = 0;
-      activeLang = "";
-      blockStart = -1;
+  const lines = markdown.split(/\r\n?|\n/);
+  while (lines.length && lines[lines.length - 1]!.trim() === "") lines.pop();
+  for (const { language, start, end } of scanFences(lines, "commonmark")) {
+    // Only a closed block at the end of the response can supply suggestions.
+    if (language === FENCE_LANG && end === lines.length - 1) {
+      return sanitizeCandidates(lines.slice(start, end));
     }
   }
-
-  // Unclosed fence or last fence was not a next-replies block.
-  if (fenceChar !== null || !lastBlock || lastBlock.lang !== FENCE_LANG) return [];
-
-  // Only accept a trailing block (only blank lines may follow it).
-  for (let i = lastBlock.endLine + 1; i < lines.length; i++) {
-    if (lines[i]!.trim() !== "") return [];
-  }
-
-  return parseCandidateLines(lastBlock.lines.join("\n"));
+  return [];
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Animated,
   Easing,
@@ -64,44 +64,44 @@ const LONG_PRESS_DELAY_MS = 320;
 const messages = defineTranslations({
   resources: {
     en: {
-      cycleReplyTitle: "Cycle quick reply suggestions",
-      dismissLabel: "Dismiss quick replies",
+      cycleReplyTitle: "Cycle through suggested replies",
+      dismissLabel: "Dismiss these suggestions",
       statusRunningLabel: "Agent running",
-      statusAttachedLabel: "Quick Reply active",
-      settingsTitle: "Quick Reply",
-      settingsEnabledLabel: "Enable quick reply suggestions",
+      statusAttachedLabel: "Reply suggestions active",
+      settingsTitle: "Suggested Replies",
+      settingsEnabledLabel: "Enable suggested replies",
       settingsEnabledHint:
-        "Show 1-3 reply suggestions above the composer after each turn. Click to fill or append below an existing draft, Shift+click or long-press to multi-select, or press Tab to cycle (applies to newly opened sessions).",
-      settingsStatusDotLabel: "Show session status dot",
+        "Show up to three suggestions above the composer. The plugin asks the agent to suggest replies when you start or reopen a session.",
+      settingsStatusDotLabel: "Show status indicator",
       settingsStatusDotHint:
-        "Display the green attachment and running indicator dot at the top-right edge above the composer.",
-      settingsGenUiAutoYieldLabel: "Auto-yield on interactive GenUI cards",
+        "A steady green dot means the plugin is active. It pulses while the agent is working.",
+      settingsGenUiAutoYieldLabel: "Hide suggestions when cards need input",
       settingsGenUiAutoYieldHint:
-        "Hide quick reply suggestions when the turn renders an interactive submission or approval Generative UI card (Form, Plan, Decision, Findings, or Send buttons).",
-      settingsGenUiFollowUpsLabel: "Fallback to GenUI FollowUps",
+        "Hide the suggestion bar when a Generative UI card asks you to fill out a form or approve an action.",
+      settingsGenUiFollowUpsLabel: "Use suggestions from Generative UI",
       settingsGenUiFollowUpsHint:
-        "Extract static prompt strings from Generative UI FollowUps(...) cards when the reply omits a next-replies block.",
-      settingsUnavailable: "Quick Reply settings unavailable.",
+        "Show follow-up prompts from cards when the agent has no suggestions of its own.",
+      settingsUnavailable: "Suggested Replies settings are unavailable.",
     },
     "zh-CN": {
-      cycleReplyTitle: "循环填入快捷回复",
-      dismissLabel: "关闭快捷回复建议",
+      cycleReplyTitle: "切换回复建议",
+      dismissLabel: "关闭本轮建议",
       statusRunningLabel: "Agent 运行中",
-      statusAttachedLabel: "快捷回复已挂载",
-      settingsTitle: "快捷回复",
-      settingsEnabledLabel: "启用快捷回复建议",
+      statusAttachedLabel: "回复建议已启用",
+      settingsTitle: "回复建议",
+      settingsEnabledLabel: "启用回复建议",
       settingsEnabledHint:
-        "回合结束后在输入框上方提供 1–3 条候选回复，支持单击填入（已有草稿时换行追加并保留原文）、Shift+单击或长按多选拼接与 Tab 循环切换（仅对开启后新创建或重开的会话生效）。",
-      settingsStatusDotLabel: "显示会话状态绿点",
+        "在输入框上方显示最多 3 条建议。新建或重新打开会话时，插件会请 Agent 生成回复建议。",
+      settingsStatusDotLabel: "显示状态指示器",
       settingsStatusDotHint:
-        "在输入框上方右边缘显示插件挂载与 Agent 运行态绿色指示点。",
-      settingsGenUiAutoYieldLabel: "GenUI 交互卡片自动退让",
+        "绿点常亮表示插件已启用，闪动表示 Agent 正在运行。",
+      settingsGenUiAutoYieldLabel: "需要输入或确认时隐藏建议",
       settingsGenUiAutoYieldHint:
-        "当本轮包含需要提交或审批的 Generative UI 交互卡片（Form、Plan、Decision、Findings 或提交型 Button）时自动隐藏快捷回复栏。",
-      settingsGenUiFollowUpsLabel: "从 GenUI FollowUps 兜底提取",
+        "当 Generative UI 卡片需要你填写内容或确认操作时，自动隐藏建议栏。",
+      settingsGenUiFollowUpsLabel: "使用卡片中的回复建议",
       settingsGenUiFollowUpsHint:
-        "当回复未输出 next-replies 代码块时，自动从 Generative UI 卡片的静态 FollowUps(...) 提取候选回复。",
-      settingsUnavailable: "快捷回复设置暂不可用。",
+        "当 Agent 未提供回复建议时，使用 Generative UI 卡片中的建议。",
+      settingsUnavailable: "暂时无法加载回复建议设置。",
     },
   },
 });
@@ -138,10 +138,14 @@ function isShiftPressEvent(event: GestureResponderEvent, fallbackShiftHeld: bool
   return fallbackShiftHeld;
 }
 
-/** Avoid hijacking Tab when web focus is inside a terminal or an unrelated form field. */
-function shouldDeclineTabOnWeb(): boolean {
-  const doc = (globalThis as { document?: { activeElement?: unknown } }).document;
-  return shouldDeclineTabForElement(doc?.activeElement as ActiveElementLike | null | undefined);
+function nextTabIndex(
+  { baseDraft, selected }: ReturnType<typeof resolveEffectiveDraft>,
+  items: readonly string[],
+): number {
+  if (baseDraft || selected.length > 1 || items.length === 0) return -1;
+  if (selected.length === 0) return 0;
+  if (items.length === 1) return -1;
+  return (items.indexOf(selected[0]!) + 1) % items.length;
 }
 
 function RunningStatusDot({
@@ -340,7 +344,7 @@ function QuickReplyFooter({
     setManagedDraft(next);
   }, []);
 
-  useEffect(() => () => clearReconcileTimer(), [clearReconcileTimer]);
+  useEffect(() => clearReconcileTimer, [clearReconcileTimer]);
 
   const subscription = useSubscription(suggestionsWatchSub, { agentId }, (event) => {
     if (event.agentId !== agentId) return;
@@ -405,16 +409,9 @@ function QuickReplyFooter({
       items: activeItems,
       withinGrace: remaining > 0,
     });
-    if (result.keepWaiting) {
-      if (result.managed !== managedDraftRef.current) {
-        updateManagedDraft(result.managed);
-      }
-      scheduleReconcile(remaining + 20);
-      return;
-    }
-
-    clearReconcileTimer();
     updateManagedDraft(result.managed);
+    if (result.keepWaiting) scheduleReconcile(remaining + 20);
+    else clearReconcileTimer();
   }, [activeItems, clearReconcileTimer, rawPrompt, scheduleReconcile, updateManagedDraft]);
 
   const effectiveDraft = resolveEffectiveDraft(
@@ -424,80 +421,40 @@ function QuickReplyFooter({
   );
   const activeSelected = effectiveDraft.selected;
   const isMultiSelected = activeSelected.length > 1;
-  const singleSelectedIdx =
-    activeSelected.length === 1 ? activeItems.indexOf(activeSelected[0]) : -1;
+  const nextTabIdx = composer ? nextTabIndex(effectiveDraft, activeItems) : -1;
+  const canTabCycle = nextTabIdx >= 0;
 
-  const hasCustomDraft = effectiveDraft.baseDraft.length > 0;
-  const canTabCycle = Boolean(
-    subscriptionActive &&
-      composer &&
-      activeItems.length > 0 &&
-      !hasCustomDraft &&
-      !isMultiSelected &&
-      (singleSelectedIdx === -1 || activeItems.length > 1),
-  );
-  const nextTabIdx = !canTabCycle
-    ? -1
-    : singleSelectedIdx === -1
-      ? 0
-      : (singleSelectedIdx + 1) % activeItems.length;
+  function applySelection(nextSelected: string[]) {
+    if (!composer || activeItems.length === 0) return;
+    const { managed, nextPrompt } = applyDraftSelection({
+      currentManaged: managedDraftRef.current,
+      currentPrompt: composer.prompt,
+      nextSelected,
+      items: activeItems,
+    });
+    updateManagedDraft(managed);
+    if (managed?.pending) {
+      lastFillAtRef.current = Date.now();
+      scheduleReconcile(DRAFT_SYNC_GRACE_MS + 20);
+    } else {
+      clearReconcileTimer();
+    }
+    composer.setPrompt(nextPrompt);
+    void composer
+      .focus({ selection: { start: nextPrompt.length, end: nextPrompt.length } })
+      .catch(() => {});
+  }
 
-  const applySelection = useCallback(
-    (nextSelected: string[]) => {
-      if (!composer || !subscriptionActive || activeItems.length === 0) return;
-      const result = applyDraftSelection({
-        currentManaged: managedDraftRef.current,
-        currentPrompt: composer.prompt,
-        nextSelected,
-        items: activeItems,
-      });
-      if (!result.managed || !result.managed.pending) {
-        clearReconcileTimer();
-        updateManagedDraft(result.managed);
-      } else {
-        lastFillAtRef.current = Date.now();
-        updateManagedDraft(result.managed);
-        scheduleReconcile(DRAFT_SYNC_GRACE_MS + 20);
-      }
-      composer.setPrompt(result.nextPrompt);
-      void composer
-        .focus({ selection: { start: result.nextPrompt.length, end: result.nextPrompt.length } })
-        .catch(() => {});
-    },
-    [
-      activeItems,
-      clearReconcileTimer,
-      composer,
-      scheduleReconcile,
-      subscriptionActive,
-      updateManagedDraft,
-    ],
-  );
+  function toggleCandidate(text: string) {
+    if (!composer) return;
+    const draft = resolveEffectiveDraft(managedDraftRef.current, composer.prompt, activeItems);
+    applySelection(toggleSelectedItem(draft.selected, text, activeItems));
+  }
 
-  const toggleCandidate = useCallback(
-    (text: string) => {
-      if (!composer || !subscriptionActive) return;
-      const effective = resolveEffectiveDraft(
-        managedDraftRef.current,
-        composer.prompt,
-        activeItems,
-      );
-      applySelection(toggleSelectedItem(effective.selected, text, activeItems));
-    },
-    [activeItems, applySelection, composer, subscriptionActive],
-  );
-
-  const handleChipPress = useCallback(
-    (text: string, event: GestureResponderEvent) => {
-      if (!composer || !subscriptionActive) return;
-      if (isShiftPressEvent(event, shiftHeldRef.current)) {
-        toggleCandidate(text);
-        return;
-      }
-      applySelection([text]);
-    },
-    [applySelection, composer, subscriptionActive, toggleCandidate],
-  );
+  function handleChipPress(text: string, event: GestureResponderEvent) {
+    if (isShiftPressEvent(event, shiftHeldRef.current)) toggleCandidate(text);
+    else applySelection([text]);
+  }
 
   const suggestionsScope = useActionScope(SCOPE_SUGGESTIONS, {
     active: canTabCycle,
@@ -506,50 +463,34 @@ function QuickReplyFooter({
   useActionHandler(
     ACTION_CYCLE_REPLY,
     () => {
-      if (!composer || !subscriptionActive || activeItems.length === 0) {
-        return { handled: false };
-      }
-      if (layout.platform === "web" && shouldDeclineTabOnWeb()) {
-        return { handled: false };
-      }
-
-      const effective = resolveEffectiveDraft(
-        managedDraftRef.current,
-        composer.prompt,
-        activeItems,
-      );
-      if (effective.baseDraft.length > 0 || effective.selected.length > 1) {
-        return { handled: false };
-      }
-      const currentIdx =
-        effective.selected.length === 1 ? activeItems.indexOf(effective.selected[0]) : -1;
-      if (currentIdx >= 0 && activeItems.length <= 1) {
-        return { handled: false };
+      if (!composer) return { handled: false };
+      if (layout.platform === "web") {
+        const { document } = globalThis as {
+          document?: { activeElement?: ActiveElementLike | null };
+        };
+        if (shouldDeclineTabForElement(document?.activeElement)) return { handled: false };
       }
 
-      const targetIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % activeItems.length;
+      // Rapid key presses can arrive before React renders the previous selection.
+      const draft = resolveEffectiveDraft(managedDraftRef.current, composer.prompt, activeItems);
+      const targetIdx = nextTabIndex(draft, activeItems);
+      if (targetIdx < 0) return { handled: false };
       applySelection([activeItems[targetIdx]!]);
     },
     { scope: suggestionsScope, enabled: canTabCycle },
   );
 
   const handleDismiss = useCallback(() => {
-    const key = activeTurnKey;
     clearReconcileTimer();
     updateManagedDraft(null);
     setState((prev) => ({ ...prev, items: [] }));
-    if (key) {
-      void dismiss({ agentId, turnKey: key }).catch(() => {});
+    if (activeTurnKey) {
+      void dismiss({ agentId, turnKey: activeTurnKey }).catch(() => {});
     }
   }, [activeTurnKey, agentId, clearReconcileTimer, dismiss, updateManagedDraft]);
 
   const isRunning = agent?.status === "running";
-  const showStatusDot = shouldShowStatusDot({
-    enabled: subscriptionActive && state.enabled,
-    attached: subscriptionActive && state.attached,
-    running: isRunning,
-    showStatusDot: subscriptionActive && state.showStatusDot,
-  });
+  const showStatusDot = subscriptionActive && shouldShowStatusDot({ ...state, running: isRunning });
   const hasItems = activeItems.length > 0;
 
   if (!hasItems && !showStatusDot) return null;
@@ -737,11 +678,7 @@ function QuickReplyFooter({
   );
 }
 
-function QuickReplySettings({
-  theme,
-  onSyncEnabled,
-}: PluginSurfaceProps & { onSyncEnabled: (enabled: boolean) => void }) {
-  const { t } = useTranslation(messages);
+function useQuickReplySettings(onSyncEnabled: (enabled: boolean) => void) {
   const settings = useSettings(quickReplySettings);
 
   useEffect(() => {
@@ -749,6 +686,16 @@ function QuickReplySettings({
       onSyncEnabled(settings.values.enabled);
     }
   }, [onSyncEnabled, settings]);
+
+  return settings;
+}
+
+function QuickReplySettings({
+  theme,
+  onSyncEnabled,
+}: PluginSurfaceProps & { onSyncEnabled: (enabled: boolean) => void }) {
+  const { t } = useTranslation(messages);
+  const settings = useQuickReplySettings(onSyncEnabled);
 
   if (settings.status === "loading") return null;
   if (settings.status !== "ready") {
@@ -808,13 +755,7 @@ function NextRepliesCodeBlock({
 }: Pick<PluginCodeBlockRenderInput, "code" | "theme"> & {
   onSyncEnabled: (enabled: boolean) => void;
 }) {
-  const settings = useSettings(quickReplySettings);
-
-  useEffect(() => {
-    if (settings.status === "ready") {
-      onSyncEnabled(settings.values.enabled);
-    }
-  }, [onSyncEnabled, settings]);
+  const settings = useQuickReplySettings(onSyncEnabled);
 
   if (settings.status === "loading" || (settings.status === "ready" && settings.values.enabled)) {
     return null;
@@ -981,8 +922,16 @@ export default function contribute(client: PluginClientContext) {
   let disposed = false;
   let stopCodeBlockRenderer: (() => void | Promise<void>) | null = null;
 
-  const registerCodeBlockRenderer = () => {
-    if (disposed || stopCodeBlockRenderer !== null) return;
+  // Unregistering restores Paseo's native renderer in already mounted Markdown views.
+  const syncCodeBlockRenderer = (enabled: boolean) => {
+    if (disposed) return;
+    if (!enabled) {
+      const stop = stopCodeBlockRenderer;
+      stopCodeBlockRenderer = null;
+      if (stop) void Promise.resolve(stop()).catch(() => {});
+      return;
+    }
+    if (stopCodeBlockRenderer) return;
     stopCodeBlockRenderer = client.addCodeBlockRenderer({
       id: "hide-next-replies",
       languages: [FENCE_LANG],
@@ -999,19 +948,6 @@ export default function contribute(client: PluginClientContext) {
     });
   };
 
-  // Register/unregister dynamically per host installation so disabling restores Paseo's native renderer
-  // and re-enabling notifies mounted Markdown views immediately.
-  const syncCodeBlockRenderer = (enabled: boolean) => {
-    if (disposed) return;
-    if (enabled) {
-      registerCodeBlockRenderer();
-    } else if (stopCodeBlockRenderer !== null) {
-      const stop = stopCodeBlockRenderer;
-      stopCodeBlockRenderer = null;
-      void Promise.resolve(stop()).catch(() => {});
-    }
-  };
-
   const BoundFooter = (props: PluginChatFooterItemProps) => (
     <QuickReplyFooter key={props.agentId} {...props} onSyncEnabled={syncCodeBlockRenderer} />
   );
@@ -1019,7 +955,7 @@ export default function contribute(client: PluginClientContext) {
     <QuickReplySettings {...props} onSyncEnabled={syncCodeBlockRenderer} />
   );
 
-  registerCodeBlockRenderer();
+  syncCodeBlockRenderer(true);
 
   const stops = [
     client.addAction({

@@ -10,10 +10,7 @@ const SOURCE_FILE_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const TEST_FILE_RE =
   /(?:^|\/)(?:__tests__|tests?)\/|(?:^|\/)(?:test|spec)(?:[-_.].+)?\.[A-Za-z0-9]+$|\.(?:test|spec)\.[A-Za-z0-9]+$/i;
 
-const nodeBuiltins = new Set([
-  ...builtinModules,
-  ...builtinModules.map((mod) => (mod.startsWith("node:") ? mod : `node:${mod}`)),
-]);
+const nodeBuiltins = new Set(builtinModules);
 
 export function isSourceFile(relPath) {
   return SOURCE_FILE_RE.test(relPath);
@@ -145,23 +142,21 @@ export function assertClientImportsSafe(fileName, sourceText) {
   );
 }
 
-function runVerifyPackage(root = process.cwd()) {
-  // 1. Validate paseo-plugin.json assets and translations.
+function runVerifyPackage() {
+  const root = process.cwd();
   const manifest = JSON.parse(readFileSync(path.join(root, "paseo-plugin.json"), "utf8"));
   assert.ok(typeof manifest.id === "string" && manifest.id.trim().length > 0, "manifest.id required");
-  const declaredAssets = [
+  const localAssets = [
     ...(typeof manifest.icon === "string" ? [manifest.icon] : []),
     ...(Array.isArray(manifest.media) ? manifest.media : []),
     ...Object.values(manifest.translations ?? {}).flatMap((entry) =>
       Array.isArray(entry?.media) ? entry.media : [],
     ),
-  ];
-  for (const asset of declaredAssets) {
-    if (/^https?:\/\//i.test(asset)) continue;
+  ].filter((asset) => !/^https?:\/\//i.test(asset));
+  for (const asset of localAssets) {
     assert.ok(existsSync(path.join(root, asset)), `Declared manifest asset missing: ${asset}`);
   }
 
-  // 2. Validate OVERVIEW*.md against Paseo registry forbidden installation commands.
   const forbiddenOverviewPattern = /\b(?:paseo\s+plugin\s+add|npm\s+install|npm\s+i)\b/i;
   for (const name of readdirSync(root)) {
     if (!/^OVERVIEW(?:\.[A-Za-z0-9-]+)?\.md$/.test(name)) continue;
@@ -173,7 +168,6 @@ function runVerifyPackage(root = process.cwd()) {
     );
   }
 
-  // 3. Static cross-platform audit on client & recursively enumerated shared runtime code.
   const sharedRuntimeFiles = walkSourceFiles(path.join(root, "shared"), "shared");
   const clientFiles = ["index.client.tsx", ...sharedRuntimeFiles];
   const forbiddenClientPatterns = [
@@ -194,7 +188,6 @@ function runVerifyPackage(root = process.cwd()) {
     }
   }
 
-  // 4. Verify npm pack tarball contents include runtime files and exclude tests/scripts.
   const packRaw = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
     cwd: root,
     encoding: "utf8",
@@ -210,7 +203,7 @@ function runVerifyPackage(root = process.cwd()) {
     "index.client.tsx",
     "index.server.ts",
     ...sharedRuntimeFiles.map((p) => p.replaceAll("\\", "/")),
-    ...declaredAssets.filter((asset) => !/^https?:\/\//i.test(asset)),
+    ...localAssets,
   ];
   for (const req of requiredTarballFiles) {
     assert.ok(files.has(req), `npm pack tarball missing required file: ${req}`);

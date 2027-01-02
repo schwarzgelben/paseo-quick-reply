@@ -1,3 +1,4 @@
+import { scanFences } from "./fences.ts";
 import { sanitizeCandidates } from "./extract.ts";
 
 export const GENUI_PROMPT_MARKER = "[paseo-plugin-genui]";
@@ -17,7 +18,6 @@ const SUBMITTING_INTERACTIVE_CALLS = new Set([
 ]);
 
 const NON_SUBMITTING_BUTTON_ACTIONS = new Set(["Copy", "OpenUrl", "Set"]);
-const SUBMITTING_BUTTON_ACTIONS = new Set(["Send", "Queue"]);
 
 interface GenUiOpenRequestLike {
   tools?: readonly { name?: unknown }[];
@@ -55,52 +55,14 @@ export function isGenUiRepairMessage(text: unknown): boolean {
   return typeof text === "string" && text.trimStart().startsWith(GENUI_REPAIR_MARKER);
 }
 
-/**
- * Extracts top-level ```ui fenced blocks from Markdown while respecting CommonMark
- * fence lengths so examples inside wider outer fences are ignored.
- */
 export function extractUiSpecsFromMarkdown(markdown: string): string[] {
   if (!markdown) return [];
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  const lines = markdown.split(/\r\n?|\n/);
   const specs: string[] = [];
-
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-  let activeLang = "";
-  let blockStart = -1;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (fenceChar === null) {
-      const open = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/.exec(line);
-      if (!open) continue;
-      const marker = open[1]!;
-      const info = open[2]!.trim();
-      if (marker[0] === "`" && info.includes("`")) continue;
-      fenceChar = marker[0] as "`" | "~";
-      fenceLen = marker.length;
-      activeLang = info.split(/\s+/)[0]?.toLowerCase() ?? "";
-      blockStart = i + 1;
-      continue;
-    }
-
-    const close = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
-    if (close.test(line)) {
-      if (activeLang === "ui") {
-        specs.push(lines.slice(blockStart, i).join("\n"));
-      }
-      fenceChar = null;
-      fenceLen = 0;
-      activeLang = "";
-      blockStart = -1;
-    }
+  // GenUI's streaming compiler also renders an unclosed trailing UI fence.
+  for (const { language, start, end } of scanFences(lines, "genui")) {
+    if (language === "ui") specs.push(lines.slice(start, end).join("\n"));
   }
-
-  // GenUI's streaming compiler still renders an unclosed trailing ```ui fence.
-  if (fenceChar !== null && activeLang === "ui") {
-    specs.push(lines.slice(blockStart).join("\n"));
-  }
-
   return specs;
 }
 
@@ -164,27 +126,30 @@ function isIdentPart(ch: string): boolean {
   return isIdentStart(ch) || (ch >= "0" && ch <= "9");
 }
 
-function skipWsAndComments(source: string, start: number): number {
+function commentEnd(source: string, start: number): number {
+  if (source.startsWith("//", start)) {
+    const end = source.indexOf("\n", start + 2);
+    return end < 0 ? source.length : end;
+  }
+  if (source.startsWith("/*", start)) {
+    const end = source.indexOf("*/", start + 2);
+    return end < 0 ? source.length : end + 2;
+  }
+  return start;
+}
+
+function skipWsAndComments(source: string, start: number, horizontalOnly = false): number {
+  const whitespace = horizontalOnly ? /[ \t]/ : /\s/;
   let i = start;
   while (i < source.length) {
-    const ch = source[i]!;
-    const next = source[i + 1];
-    if (/\s/.test(ch)) {
-      i += 1;
+    if (whitespace.test(source[i]!)) {
+      i++;
       continue;
     }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== "\n") i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
-      i = Math.min(i + 2, source.length);
-      continue;
-    }
-    break;
+    const end = commentEnd(source, i);
+    if (end === i) break;
+    if (horizontalOnly && source.slice(i, end).includes("\n")) return end;
+    i = end;
   }
   return i;
 }
@@ -244,7 +209,7 @@ function readStringLiteral(source: string, start: number): { value: string | nul
   return { value: null, end: i };
 }
 
-function skipBalancedExpression(source: string, start: number, stopChars: string): number {
+function skipArrayElement(source: string, start: number): number {
   let i = start;
   let paren = 0;
   let bracket = 0;
@@ -254,7 +219,7 @@ function skipBalancedExpression(source: string, start: number, stopChars: string
     i = skipWsAndComments(source, i);
     if (i >= source.length) break;
     const ch = source[i]!;
-    if (paren === 0 && bracket === 0 && brace === 0 && stopChars.includes(ch)) {
+    if (paren === 0 && bracket === 0 && brace === 0 && (ch === "," || ch === "]")) {
       return i;
     }
     if (ch === '"' || ch === "'" || ch === "`") {
@@ -300,11 +265,11 @@ function parseStringArrayLiteral(
         i = after;
         continue;
       }
-      i = skipBalancedExpression(source, after, ",]");
+      i = skipArrayElement(source, after);
       continue;
     }
 
-    i = skipBalancedExpression(source, i, ",]");
+    i = skipArrayElement(source, i);
   }
 
   return { items, end: i, closed: false };
@@ -343,38 +308,16 @@ function stripStringsAndComments(source: string): string {
 
   while (i < source.length) {
     const ch = source[i]!;
-    const next = source[i + 1];
-
-    if (ch === "/" && next === "/") {
+    const end = commentEnd(source, i);
+    if (end !== i) {
       out.push(" ");
-      i += 2;
-      while (i < source.length && source[i] !== "\n") i++;
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      out.push(" ");
-      i += 2;
-      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i++;
-      i = Math.min(i + 2, source.length);
+      i = end;
       continue;
     }
 
     if (ch === '"' || ch === "'") {
-      const quote = ch;
       out.push(" ");
-      i += 1;
-      while (i < source.length) {
-        if (source[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (source[i] === quote) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
+      i = readStringLiteral(source, i).end;
       continue;
     }
 
@@ -421,8 +364,7 @@ function findMatchingParen(code: string, openIdx: number): number {
   return code.length;
 }
 
-function collectCallNames(code: string): Set<string> {
-  const names = new Set<string>();
+function* componentCalls(code: string) {
   let i = 0;
   while (i < code.length) {
     if (!isIdentStart(code[i]!)) {
@@ -440,69 +382,32 @@ function collectCallNames(code: string): Set<string> {
     let next = i;
     while (next < code.length && /\s/.test(code[next]!)) next += 1;
     if (code[next] === "(") {
-      names.add(code.slice(start, i));
+      yield { name: code.slice(start, i), open: next };
     }
   }
-  return names;
 }
 
-function isInteractiveButtonCall(argsCode: string): boolean {
-  const nestedCalls = collectCallNames(argsCode);
-  for (const name of SUBMITTING_BUTTON_ACTIONS) {
-    if (nestedCalls.has(name)) return true;
-  }
-  for (const name of NON_SUBMITTING_BUTTON_ACTIONS) {
-    if (nestedCalls.has(name)) return false;
-  }
-  // Button(label) without an explicit action defaults to Send(label) in GenUI.
-  return true;
-}
-
-/**
- * Returns true when a GenUI spec asks for explicit submission/approval/selection
- * (Form, Plan, Decision, Findings, Other, Send/Queue/default Button, comments/editable).
- * FollowUps alone is NOT treated as blocking so Quick Reply can surface or mirror it.
- */
 export function isInteractiveGenUiSpec(spec: string): boolean {
-  if (!spec || !spec.trim()) return false;
+  if (!spec) return false;
   const code = stripStringsAndComments(spec);
+  if (/\b(?:comments|editable)\s*:\s*true\b/.test(code)) return true;
 
-  if (/\b(?:comments|editable)\s*:\s*true\b/.test(code)) {
-    return true;
-  }
+  for (const { name, open } of componentCalls(code)) {
+    if (SUBMITTING_INTERACTIVE_CALLS.has(name)) return true;
+    if (name !== "Button") continue;
 
-  let i = 0;
-  while (i < code.length) {
-    if (!isIdentStart(code[i]!)) {
-      i += 1;
-      continue;
-    }
-    const start = i;
-    i += 1;
-    while (i < code.length && isIdentPart(code[i]!)) i += 1;
-    const ident = code.slice(start, i);
-
-    let prev = start - 1;
-    while (prev >= 0 && /\s/.test(code[prev]!)) prev -= 1;
-    if (prev >= 0 && code[prev] === ".") continue;
-
-    let next = i;
-    while (next < code.length && /\s/.test(code[next]!)) next += 1;
-    if (code[next] !== "(") continue;
-
-    if (SUBMITTING_INTERACTIVE_CALLS.has(ident)) {
-      return true;
-    }
-
-    if (ident === "Button") {
-      const closeIdx = findMatchingParen(code, next);
-      const argsCode = code.slice(next + 1, closeIdx);
-      if (isInteractiveButtonCall(argsCode)) {
-        return true;
+    // A button defaults to Send. The outer scan also sees nested Send/Queue calls
+    // when a button combines a local action with a submitting one.
+    const args = code.slice(open + 1, findMatchingParen(code, open));
+    let localAction = false;
+    for (const call of componentCalls(args)) {
+      if (NON_SUBMITTING_BUTTON_ACTIONS.has(call.name)) {
+        localAction = true;
+        break;
       }
     }
+    if (!localAction) return true;
   }
-
   return false;
 }
 
@@ -510,34 +415,20 @@ export function hasInteractiveGenUi(specs: readonly string[]): boolean {
   return specs.some(isInteractiveGenUiSpec);
 }
 
-function skipHorizontalWsAndComments(source: string, start: number): number {
-  let i = start;
-  while (i < source.length) {
-    const ch = source[i]!;
-    const next = source[i + 1];
-    if (ch === " " || ch === "\t") {
-      i += 1;
-      continue;
+function endsStaticBinding(source: string, afterArray: number): boolean {
+  if (afterArray >= source.length || source[afterArray] === ";") return true;
+  if (source[afterArray] !== "\n") return false;
+
+  // An operator on the next line continues the expression, e.g. a chained .map().
+  const next = skipWsAndComments(source, afterArray);
+  if (next >= source.length) return true;
+  if (".?[(+-*/%=!<>&|^:,~".includes(source[next]!)) return false;
+  for (const operator of ["in", "instanceof"]) {
+    if (source.startsWith(operator, next) && !isIdentPart(source[next + operator.length] ?? "")) {
+      return false;
     }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== "\n") i += 1;
-      break;
-    }
-    if (ch === "/" && next === "*") {
-      let end = i + 2;
-      let hasNewline = false;
-      while (end < source.length && !(source[end] === "*" && source[end + 1] === "/")) {
-        if (source[end] === "\n") hasNewline = true;
-        end += 1;
-      }
-      i = Math.min(end + 2, source.length);
-      if (hasNewline) break;
-      continue;
-    }
-    break;
   }
-  return i;
+  return true;
 }
 
 function collectTopLevelStringListBindings(spec: string): Map<string, string[]> {
@@ -551,8 +442,6 @@ function collectTopLevelStringListBindings(spec: string): Map<string, string[]> 
 
   while (i < source.length) {
     const ch = source[i]!;
-    const next = source[i + 1];
-
     if (ch === " " || ch === "\t") {
       i += 1;
       continue;
@@ -562,18 +451,10 @@ function collectTopLevelStringListBindings(spec: string): Map<string, string[]> 
       i += 1;
       continue;
     }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== "\n") i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") atStmtStart = true;
-        i += 1;
-      }
-      i = Math.min(i + 2, source.length);
+    const endComment = commentEnd(source, i);
+    if (endComment !== i) {
+      if (source.slice(i, endComment).includes("\n")) atStmtStart = true;
+      i = endComment;
       continue;
     }
     if (ch === '"' || ch === "'" || ch === "`") {
@@ -583,58 +464,26 @@ function collectTopLevelStringListBindings(spec: string): Map<string, string[]> 
     }
 
     if (paren === 0 && bracket === 0 && brace === 0 && atStmtStart && isIdentStart(ch)) {
-      const start = i;
-      let end = i + 1;
-      while (end < source.length && isIdentPart(source[end]!)) end += 1;
-      const name = source.slice(start, end);
-      const eqIdx = skipHorizontalWsAndComments(source, end);
-      if (
-        source[eqIdx] === "=" &&
-        source[eqIdx + 1] !== "=" &&
-        source[eqIdx + 1] !== ">"
-      ) {
-        const rhsIdx = skipWsAndComments(source, eqIdx + 1);
-        if (source[rhsIdx] === "[") {
-          const parsed = parseStringArrayLiteral(source, rhsIdx);
-          const afterArr = skipHorizontalWsAndComments(source, parsed.end);
-          let isStaticStmtEnd =
-            afterArr >= source.length ||
-            source[afterArr] === "\n" ||
-            source[afterArr] === ";";
-          // A newline after `[...]` does not end the binding if the next token continues the expression.
-          if (isStaticStmtEnd && source[afterArr] === "\n") {
-            const nextTokenIdx = skipWsAndComments(source, afterArr);
-            const nextChar = source[nextTokenIdx];
-            if (
-              nextChar !== undefined &&
-              (".?[(+-*/%=!<>&|^:,~".includes(nextChar) ||
-                ((source.startsWith("in", nextTokenIdx) &&
-                  !isIdentPart(source[nextTokenIdx + 2] ?? "")) ||
-                  (source.startsWith("instanceof", nextTokenIdx) &&
-                    !isIdentPart(source[nextTokenIdx + 10] ?? ""))))
-            ) {
-              isStaticStmtEnd = false;
-            }
-          }
-          if (parsed.closed && isStaticStmtEnd && parsed.items.length > 0) {
-            bindings.set(name, parsed.items);
-            i = afterArr;
-            atStmtStart = false;
-            continue;
-          }
-          // Dynamic chained expression (e.g. `x = ["raw"].map(f)`) invalidates any earlier static binding.
-          bindings.delete(name);
-          i = parsed.end;
-          atStmtStart = false;
-          continue;
-        }
-        bindings.delete(name);
-        i = eqIdx + 1;
-        atStmtStart = false;
-        continue;
-      }
       atStmtStart = false;
-      i = end;
+      const start = i;
+      i++;
+      while (i < source.length && isIdentPart(source[i]!)) i++;
+      const name = source.slice(start, i);
+      const eq = skipWsAndComments(source, i, true);
+      if (source[eq] !== "=" || source[eq + 1] === "=" || source[eq + 1] === ">") continue;
+
+      // A dynamic reassignment invalidates a previous static binding.
+      bindings.delete(name);
+      i = eq + 1;
+      const rhs = skipWsAndComments(source, i);
+      if (source[rhs] !== "[") continue;
+      const parsed = parseStringArrayLiteral(source, rhs);
+      i = parsed.end;
+      const afterArray = skipWsAndComments(source, i, true);
+      if (parsed.closed && parsed.items.length > 0 && endsStaticBinding(source, afterArray)) {
+        bindings.set(name, parsed.items);
+        i = afterArray;
+      }
       continue;
     }
 
@@ -704,12 +553,9 @@ export function extractGenUiFollowUps(specs: readonly string[]): string[] {
         const afterArr = skipWsAndComments(spec, parsed.end);
         if (parsed.closed && (spec[afterArr] === "," || spec[afterArr] === ")")) {
           raw.push(...parsed.items);
-          prevSigChar = "]";
-          i = afterArr;
-          continue;
         }
         prevSigChar = "]";
-        i = parsed.end;
+        i = afterArr;
         continue;
       }
 

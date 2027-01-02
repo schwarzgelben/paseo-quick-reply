@@ -2,8 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import {
   shouldDeclineTabForElement,
@@ -135,40 +133,24 @@ test("shouldShowStatusDot respects enabled, setting toggle, and attachment/runni
   );
 });
 
-// ---------------------------------------------------------------------------
-// Real index.client.tsx React lifecycle & interaction harness
-// ---------------------------------------------------------------------------
+// Render the registered footer with a small hook host so agent keys and effect cleanup are exercised.
+let currentInstance;
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const clientTestRuntime = {
-  currentInstance: null,
-  host: null,
-};
+function depsChanged(prev, next) {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return prev.some((value, i) => !Object.is(value, next[i]));
+}
 
 function createHookHost() {
-  let rootInstance = null;
-  const instances = new Map();
-
-  function depsChanged(prev, next) {
-    if (!prev || !next) return true;
-    if (prev.length !== next.length) return true;
-    for (let i = 0; i < prev.length; i += 1) {
-      if (!Object.is(prev[i], next[i])) return true;
-    }
-    return false;
-  }
+  const root = { children: new Map(), hooks: [] };
 
   function unmountInstance(inst) {
-    if (!inst) return;
     for (const child of inst.children.values()) {
       unmountInstance(child);
     }
     inst.children.clear();
     for (const hook of inst.hooks) {
-      if (hook && hook.kind === "effect" && typeof hook.cleanup === "function") {
-        hook.cleanup();
-        hook.cleanup = null;
-      }
+      hook.cleanup?.();
     }
   }
 
@@ -182,39 +164,35 @@ function createHookHost() {
     if (typeof node.type === "function") {
       const key = node.key != null ? `key:${String(node.key)}` : `type:${node.type.name || "anon"}`;
       const id = `${parentPath}/${key}`;
-      let inst = parentInst ? parentInst.children.get(id) : instances.get(id);
+      let inst = parentInst.children.get(id);
       if (inst && inst.type !== node.type) {
         unmountInstance(inst);
         inst = null;
       }
       if (!inst) {
         inst = {
-          id,
           type: node.type,
           hooks: [],
-          hookCursor: 0,
-          pendingEffects: [],
           children: new Map(),
         };
-        if (parentInst) parentInst.children.set(id, inst);
-        else instances.set(id, inst);
+        parentInst.children.set(id, inst);
       }
       inst.seen = true;
       inst.hookCursor = 0;
       inst.pendingEffects = [];
       for (const child of inst.children.values()) child.seen = false;
 
-      const prevCurrent = clientTestRuntime.currentInstance;
-      clientTestRuntime.currentInstance = inst;
+      const prevCurrent = currentInstance;
+      currentInstance = inst;
       let rendered;
       try {
         rendered = node.type(node.props ?? {});
       } finally {
-        clientTestRuntime.currentInstance = prevCurrent;
+        currentInstance = prevCurrent;
       }
       const tree = renderNode(rendered, id, inst);
 
-      for (const [childId, child] of Array.from(inst.children.entries())) {
+      for (const [childId, child] of inst.children) {
         if (!child.seen) {
           unmountInstance(child);
           inst.children.delete(childId);
@@ -222,14 +200,10 @@ function createHookHost() {
       }
 
       for (const eff of inst.pendingEffects) {
-        if (typeof eff.cleanup === "function") {
-          eff.cleanup();
-          eff.cleanup = null;
-        }
+        eff.cleanup?.();
         const cleanup = eff.fn();
         eff.cleanup = typeof cleanup === "function" ? cleanup : null;
       }
-      inst.pendingEffects = [];
       return tree;
     }
 
@@ -254,39 +228,18 @@ function createHookHost() {
   }
 
   return {
-    depsChanged,
-    render(element) {
-      const rootKey = element.key != null ? `key:${String(element.key)}` : `type:${element.type.name || "root"}`;
-      const prevRootId = rootInstance?.id;
-      const nextRootId = `root/${rootKey}`;
-      if (rootInstance && prevRootId !== nextRootId) {
-        unmountInstance(rootInstance);
-        instances.delete(prevRootId);
-        rootInstance = null;
-      }
-      const tree = renderNode(element, "root", null);
-      rootInstance = instances.get(nextRootId) ?? null;
-      return tree;
-    },
-    unmount() {
-      for (const inst of instances.values()) {
-        unmountInstance(inst);
-      }
-      instances.clear();
-      rootInstance = null;
-    },
+    render: (element) => renderNode(element, "root", root),
+    unmount: () => unmountInstance(root),
   };
 }
 
 globalThis.__quickReplyClientTest = {
-  runtime: clientTestRuntime,
   hooks: {
     useState(initial) {
-      const inst = clientTestRuntime.currentInstance;
+      const inst = currentInstance;
       const idx = inst.hookCursor++;
       if (inst.hooks.length <= idx) {
         inst.hooks.push({
-          kind: "state",
           value: typeof initial === "function" ? initial() : initial,
         });
       }
@@ -297,45 +250,37 @@ globalThis.__quickReplyClientTest = {
       return [slot.value, setter];
     },
     useRef(initial) {
-      const inst = clientTestRuntime.currentInstance;
+      const inst = currentInstance;
       const idx = inst.hookCursor++;
       if (inst.hooks.length <= idx) {
-        inst.hooks.push({ kind: "ref", value: { current: initial } });
+        inst.hooks.push({ value: { current: initial } });
       }
       return inst.hooks[idx].value;
     },
     useCallback(fn, deps) {
-      const inst = clientTestRuntime.currentInstance;
+      const inst = currentInstance;
       const idx = inst.hookCursor++;
       const prev = inst.hooks[idx];
-      if (!prev || clientTestRuntime.host.depsChanged(prev.deps, deps)) {
-        inst.hooks[idx] = { kind: "callback", fn, deps };
+      if (!prev || depsChanged(prev.deps, deps)) {
+        inst.hooks[idx] = { fn, deps };
       }
       return inst.hooks[idx].fn;
     },
     useEffect(fn, deps) {
-      const inst = clientTestRuntime.currentInstance;
+      const inst = currentInstance;
       const idx = inst.hookCursor++;
       const prev = inst.hooks[idx];
-      if (!prev) {
-        const slot = { kind: "effect", fn, deps, cleanup: null };
-        inst.hooks.push(slot);
-        inst.pendingEffects.push(slot);
-      } else if (clientTestRuntime.host.depsChanged(prev.deps, deps)) {
-        prev.fn = fn;
-        prev.deps = deps;
-        inst.pendingEffects.push(prev);
-      }
+      if (prev && !depsChanged(prev.deps, deps)) return;
+      const slot = { fn, deps, cleanup: prev?.cleanup };
+      inst.hooks[idx] = slot;
+      inst.pendingEffects.push(slot);
     },
   },
   sdkState: null,
 };
 
-let clientModulePromise = null;
-function loadClientContribute() {
-  if (clientModulePromise) return clientModulePromise;
-
-  registerHooks({
+async function loadClientContribute() {
+  const registration = registerHooks({
     resolve(specifier, context, nextResolve) {
       if (
         specifier === "react" ||
@@ -346,12 +291,6 @@ function loadClientContribute() {
       ) {
         return { shortCircuit: true, url: `qr-test:///${specifier}` };
       }
-      if (specifier === "./index.client.tsx") {
-        return {
-          shortCircuit: true,
-          url: new URL("./index.client.tsx", import.meta.url).href,
-        };
-      }
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
@@ -360,13 +299,7 @@ function loadClientContribute() {
           shortCircuit: true,
           format: "module",
           source: `
-            const hooks = globalThis.__quickReplyClientTest.hooks;
-            export const Fragment = Symbol.for("react.fragment");
-            export const useState = (...a) => hooks.useState(...a);
-            export const useRef = (...a) => hooks.useRef(...a);
-            export const useCallback = (...a) => hooks.useCallback(...a);
-            export const useEffect = (...a) => hooks.useEffect(...a);
-            export default { Fragment, useState, useRef, useCallback, useEffect };
+            export const { useState, useRef, useCallback, useEffect } = globalThis.__quickReplyClientTest.hooks;
           `,
         };
       }
@@ -426,7 +359,7 @@ function loadClientContribute() {
               const c = state().composers.get(agentId);
               return c ? [c] : [];
             };
-            export const useRpc = (contract) => (input) => state().rpc(contract.name, input);
+            export const useRpc = () => async () => true;
             export const useSettings = () => state().settings;
             export const useSubscription = (_contract, input, onEvent) => {
               state().onSubRender(input.agentId, onEvent);
@@ -457,7 +390,7 @@ function loadClientContribute() {
         };
       }
       if (url.endsWith("/index.client.tsx")) {
-        const raw = readFileSync(path.join(__dirname, "index.client.tsx"), "utf8");
+        const raw = readFileSync(new URL(url), "utf8");
         const compiled = ts.transpileModule(raw, {
           fileName: "index.client.tsx",
           compilerOptions: {
@@ -472,54 +405,48 @@ function loadClientContribute() {
     },
   });
 
-  clientModulePromise = import("./index.client.tsx").then((mod) => mod.default);
-  return clientModulePromise;
+  try {
+    return (await import("./index.client.tsx")).default;
+  } finally {
+    registration.deregister();
+  }
 }
 
-function collectNodes(tree, predicate, out = []) {
+const contribute = await loadClientContribute();
+
+function collectSuggestionButtons(tree, out = []) {
   if (!tree || typeof tree !== "object") return out;
   if (Array.isArray(tree)) {
-    for (const item of tree) collectNodes(item, predicate, out);
+    for (const item of tree) collectSuggestionButtons(item, out);
     return out;
   }
-  if (predicate(tree)) out.push(tree);
+  if (tree.type === "Pressable" && typeof tree.props.accessibilityState?.selected === "boolean") {
+    out.push(tree);
+  }
   if (tree.props?.children !== undefined) {
-    collectNodes(tree.props.children, predicate, out);
+    collectSuggestionButtons(tree.props.children, out);
   }
   return out;
 }
 
-function createClientFixture() {
-  const composers = new Map();
-  const agents = new Map();
-  const scopes = new Map();
-  const actionHandlers = new Map();
-  const rpcCalls = [];
+function createClientFixture(t) {
   const subListeners = new Map();
   const codeBlockRegistrations = [];
   let footerComponent = null;
 
-  const makeComposer = (initialPrompt = "") => {
-    const composer = {
-      prompt: initialPrompt,
-      setPromptCalls: [],
-      focusCalls: [],
-      setPrompt(next) {
-        composer.setPromptCalls.push(next);
-        composer.prompt = next;
-      },
-      async focus(opts) {
-        composer.focusCalls.push(opts);
-      },
-    };
-    return composer;
-  };
+  const makeComposer = (prompt) => ({
+    prompt,
+    setPrompt(next) {
+      this.prompt = next;
+    },
+    async focus() {},
+  });
 
   const sdkState = {
-    agents,
-    composers,
-    scopes,
-    actionHandlers,
+    agents: new Map(),
+    composers: new Map(),
+    scopes: new Map(),
+    actionHandlers: new Map(),
     subscriptionStatus: { status: "live" },
     settings: {
       status: "ready",
@@ -535,10 +462,6 @@ function createClientFixture() {
     },
     onSubRender(agentId, onEvent) {
       subListeners.set(agentId, onEvent);
-    },
-    async rpc(method, input) {
-      rpcCalls.push({ method, input });
-      return true;
     },
   };
 
@@ -579,30 +502,34 @@ function createClientFixture() {
     },
   };
 
+  globalThis.__quickReplyClientTest.sdkState = sdkState;
+  const host = createHookHost();
+  const dispose = contribute(client);
+  t.after(async () => {
+    host.unmount();
+    await dispose();
+    globalThis.__quickReplyClientTest.sdkState = null;
+  });
+  assert.ok(footerComponent, "BoundFooter must be registered");
   return {
     sdkState,
-    client,
-    theme,
     makeComposer,
-    rpcCalls,
     codeBlockRegistrations,
-    getFooter: () => footerComponent,
+    renderFor(agentId) {
+      return host.render({
+        type: footerComponent,
+        props: { agentId, theme, layout: { platform: "web", compact: false } },
+      });
+    },
     emit(event) {
       subListeners.get(event.agentId)?.(event);
     },
   };
 }
 
-test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and clears on subscription close", async () => {
-  const contribute = await loadClientContribute();
-  const fixture = createClientFixture();
-  globalThis.__quickReplyClientTest.sdkState = fixture.sdkState;
-  const host = createHookHost();
-  clientTestRuntime.host = host;
-
-  const dispose = contribute(fixture.client);
-  const Footer = fixture.getFooter();
-  assert.ok(Footer, "BoundFooter must be registered");
+test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and clears on subscription close", (t) => {
+  const fixture = createClientFixture(t);
+  const { renderFor } = fixture;
   assert.equal(fixture.codeBlockRegistrations.length, 1);
 
   const composerA = fixture.makeComposer("先别提交\nRun tests");
@@ -612,41 +539,33 @@ test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and
   fixture.sdkState.agents.set("agent-a", { status: "idle" });
   fixture.sdkState.agents.set("agent-b", { status: "idle" });
 
-  const renderFor = (agentId) =>
-    host.render({
-      $$typeof: "el",
-      type: Footer,
-      key: null,
-      props: {
-        agentId,
-        theme: fixture.theme,
-        layout: { platform: "web", compact: false },
-      },
-    });
-
   // Mount agent-a and deliver candidates including "Run tests" (which matches user's hand-typed last line).
   renderFor("agent-a");
-  fixture.emit({
+  const firstTurn = {
     agentId: "agent-a",
     turnKey: "turn-1",
     items: ["Run tests", "Show diff"],
     attached: true,
     enabled: true,
     showStatusDot: true,
-  });
+  };
+  fixture.emit(firstTurn);
   let tree = renderFor("agent-a");
 
   // Clicking "Show diff" preserves user's hand-typed "Run tests" line and appends below it.
-  const chips = () =>
-    collectNodes(
-      tree,
-      (n) => n.type === "Pressable" && n.props.accessibilityLabel !== "Dismiss quick replies",
-    );
+  const chips = () => collectSuggestionButtons(tree);
   assert.equal(chips().length, 2);
   assert.equal(fixture.sdkState.scopes.get("suggestions"), false); // custom draft disables Tab
   chips()[1].props.onPress({ shiftKey: false });
   assert.equal(composerA.prompt, "先别提交\nRun tests\nShow diff");
+  // Closing an idle agent keeps its subscription live and the selected suffix editable.
+  fixture.sdkState.agents.set("agent-a", { status: "closed" });
+  fixture.emit({ ...firstTurn, items: [...firstTurn.items] });
   tree = renderFor("agent-a");
+  assert.equal(chips()[1].props.accessibilityState.selected, true);
+  const statusDot = tree.props.children.at(-1).props.children;
+  assert.equal(statusDot.props.accessibilityRole, "text");
+  assert.equal(statusDot.props.accessible, true);
 
   // Switching to "Run tests" replaces only the appended suffix; hand-typed line remains intact.
   chips()[0].props.onPress({ shiftKey: false });
@@ -692,7 +611,7 @@ test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and
   assert.equal(chips().length, 0);
   assert.equal(composerB.prompt, "Draft on B");
 
-  // When subscription enters closed/error, chips clear and Tab scope disables immediately.
+  // Tab inserts a lone suggestion once, then yields to normal keyboard navigation.
   fixture.emit({
     agentId: "agent-b",
     turnKey: "turn-b1",
@@ -703,6 +622,17 @@ test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and
   });
   tree = renderFor("agent-b");
   assert.equal(chips().length, 1);
+  composerB.prompt = "";
+  tree = renderFor("agent-b");
+  const cycle = fixture.sdkState.actionHandlers.get("cycle-reply").handler;
+  cycle();
+  assert.equal(composerB.prompt, "Option B");
+  assert.deepEqual(cycle(), { handled: false });
+  tree = renderFor("agent-b");
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
+  composerB.prompt = "";
+  tree = renderFor("agent-b");
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
 
   fixture.sdkState.subscriptionStatus = { status: "closed" };
   tree = renderFor("agent-b");
@@ -729,21 +659,10 @@ test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and
     showStatusDot: true,
   });
   assert.equal(fixture.codeBlockRegistrations.length, 2);
-
-  host.unmount();
-  await dispose();
 });
 
-test("QuickReplyFooter preserves Tab cycling and chip replacement across delayed A -> B -> A echoes", async () => {
-  const contribute = await loadClientContribute();
-  const fixture = createClientFixture();
-  globalThis.__quickReplyClientTest.sdkState = fixture.sdkState;
-  const host = createHookHost();
-  clientTestRuntime.host = host;
-
-  const dispose = contribute(fixture.client);
-  const Footer = fixture.getFooter();
-
+test("QuickReplyFooter preserves Tab cycling and chip replacement across delayed A -> B -> A echoes", (t) => {
+  const fixture = createClientFixture(t);
   // Delayed-echo composer: setPrompt records queued writes without updating composer.prompt yet.
   const queuedEchoes = [];
   const delayedComposer = {
@@ -756,18 +675,7 @@ test("QuickReplyFooter preserves Tab cycling and chip replacement across delayed
   fixture.sdkState.composers.set("agent-delay", delayedComposer);
   fixture.sdkState.agents.set("agent-delay", { status: "idle" });
 
-  const renderDelay = () =>
-    host.render({
-      $$typeof: "el",
-      type: Footer,
-      key: null,
-      props: {
-        agentId: "agent-delay",
-        theme: fixture.theme,
-        layout: { platform: "web", compact: false },
-      },
-    });
-
+  const renderDelay = () => fixture.renderFor("agent-delay");
   renderDelay();
   fixture.emit({
     agentId: "agent-delay",
@@ -793,14 +701,8 @@ test("QuickReplyFooter preserves Tab cycling and chip replacement across delayed
 
   // Provenance must survive: Tab scope stays active and clicking Show diff replaces instead of appending.
   assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
-  const chips = collectNodes(
-    tree,
-    (n) => n.type === "Pressable" && n.props.accessibilityLabel !== "Dismiss quick replies",
-  );
+  const chips = collectSuggestionButtons(tree);
   queuedEchoes.length = 0;
   chips[1].props.onPress({ shiftKey: false });
   assert.deepEqual(queuedEchoes, ["Show diff"]);
-
-  host.unmount();
-  await dispose();
 });

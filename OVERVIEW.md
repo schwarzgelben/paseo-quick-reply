@@ -1,11 +1,30 @@
-Quick Reply shows 1 to 3 follow-up reply suggestions above the composer when an interactive agent turn completes. Click or tap any suggestion to fill the composer without sending, Shift+click or long-press to combine multiple suggestions in order, or press Tab to cycle through suggestions while the composer is empty or holds a single selected suggestion.
+After your agent completes a reply, up to three suggested follow-ups appear above the composer. Click or tap one to add it to your draft, then edit before sending.
 
-When an interactive session opens, the plugin appends a short formatting instruction via Paseo's `appendSystemPrompt` hook asking the model to end helpful replies with a fenced `next-replies` code block. While enabled, the client hides `next-replies` code blocks in agent chats during streaming (including typewriter reveals inside Generative UI text segments) and once closed with valid candidates, while leaving workspace file previews and disabled sessions untouched. When a turn finishes, the server reads the tail of the conversation timeline, parses and filters the trailing `next-replies` block, and pushes the candidates to the chat footer. No extra model API requests or external network calls are made.
+## Using suggestions
 
-Quick Reply interoperates automatically with the Generative UI (`paseo-plugin-genui`) plugin without extra configuration. When Generative UI is active on a session, Quick Reply appends a brief coordination rule to consolidate follow-up prompts into `next-replies` and avoid duplicating `FollowUps`. When a turn renders an interactive submission or approval card (`Form`, `Plan`, `Decision`, `Findings`, `Other`, submitting `Button` actions, or `comments: true` / `editable: true`) via a `ui` fence or `render_ui` block, Quick Reply automatically yields; display-only cards and local buttons (`Copy`, `OpenUrl`, `Set`) keep suggestions visible. If no `next-replies` block is emitted, Quick Reply falls back to extracting static prompt literals from `FollowUps(...)`, and preserves the preceding turn's suggestions across `[genui]` auto-repair turns unless the repaired card is interactive.
+- If you already have text in the composer, the suggestion is appended on a new line below it. Clicking another suggestion replaces only the plugin-inserted part.
+- Press `Tab` to insert the first suggestion or cycle through the rest. `Tab` is active only when the composer has no custom text and holds at most one selected suggestion (and keeps its normal behavior once a lone suggestion is selected, or on web inside a terminal or another form field).
+- `Shift`-click or long-press to toggle multi-selection. Selected suggestions are inserted on separate lines in selection order, with order badges shown on the chips when two or more are selected. Deselecting all of them restores your original draft verbatim.
+- Click the close button (`×`) to dismiss the current turn’s suggestions while keeping your draft. Sending a message also clears the bar.
 
-Requires Paseo 0.23.2 or later and an agent provider that supports `appendSystemPrompt`. Configure preferences per host in Settings -> Plugins -> Quick Reply: enable or disable the plugin (applies to newly created or reopened interactive sessions), toggle the session status indicator dot, and control Generative UI interactive-card auto-yield and `FollowUps` fallback extraction.
+## Settings and status indicator
 
-Clicking or tapping a suggestion fills the composer—or appends it on a new line below any existing custom draft without overwriting what you typed—focuses the cursor at the end, and keeps the bar open with the active suggestion highlighted so you can switch only the trailing suggestion before pressing Enter. Holding Shift while clicking, or long-pressing a suggestion on touch devices and desktop, toggles suggestions in or out of a multi-line selection in selection order below any existing draft, displaying order badges when two or more suggestions are selected and restoring your original draft (or clearing the composer when empty) if the last selected item is toggled off. The `cycle-reply` shortcut defaults to `Tab` and can be rebound in Settings -> Shortcuts. On web, Tab is declined when focus is in a terminal or a form field outside the message composer, when multiple suggestions are selected, and whenever you have custom text in the composer. A small green indicator sits at the top-right edge above the composer: steady when Quick Reply is attached to the session, and pulsing while the agent is running. Click the dismiss button or send a message to clear the current suggestions.
+In **Settings → Plugins → Suggested Replies**, you can configure four per-host toggles (all enabled by default): enabling suggested replies, showing the status indicator dot, hiding suggestions when a card needs input, and falling back to static card prompts.
 
-The plugin requests `workspace.read` to read recent timeline entries for the active agent. Background agents, subagents, and `paseo-bots` delegated sessions are skipped. Extracted candidates from both `next-replies` and `FollowUps` fallbacks are capped at 3 lines and 120 characters, and lines matching common credential patterns or destructive shell commands are filtered out. Suggestions depend on the active model following the appended prompt instruction and may be omitted when no clear next step applies.
+When enabled, a steady green dot above the composer indicates the current session is attached; it pulses while the agent is running. You can rebind the `Tab` shortcut under **Cycle through suggested replies** in **Settings → Shortcuts**.
+
+## Generative UI
+
+By default, the plugin hides the suggestion bar when a Generative UI card asks for input or submission (such as forms, plans, decisions, findings, or submit buttons). The bar stays visible for read-only cards and local actions such as copying text, opening a link, or updating local state.
+
+When the agent provides no `next-replies` suggestions, the plugin can fall back to static `FollowUps` prompts from cards. Across `[genui]` repair turns, it preserves the previous turn’s suggestions and dismissal state unless the repaired card requires input.
+
+## How suggestions are generated
+
+When you start or reopen an interactive session, the plugin adds a short instruction via `appendSystemPrompt` asking the model to end its reply with a `next-replies` code block in your language. The block is hidden in agent chats during streaming and once completed with valid suggestions. The model may skip suggestions when there is no clear next step. No extra model calls or external network requests are made.
+
+## Privacy and permissions
+
+The plugin uses `workspace.read` to read recent messages in the current conversation and re-verifies agent access before pushing suggestions. It skips archived sessions, background tasks, subagents, and sessions delegated by `paseo-bots`. It deduplicates suggestions and filters out control characters, items longer than 120 characters, common credential patterns, and destructive shell commands.
+
+Requires Paseo 0.23.2 or later and an agent provider that supports `appendSystemPrompt`.
