@@ -2,6 +2,18 @@
 
 All notable changes to `paseo-suggested-replies` (formerly `paseo-quick-reply`) are documented in this file.
 
+## [0.3.2] - 2027-01-02
+
+### Fixed
+- **Long-turn suggestion preservation**: stopped discarding valid `next-replies` suggestions when a long tool-call turn exceeds the 230-entry lookback budget (`30 + 5 × 40`) without encountering any interactive GenUI cards; conservative yielding now applies only when an older-page pagination request explicitly fails while `genUiAutoYield` is enabled.
+
+### Changed
+- **Prompt guidance for display-only reports**: tightened `SYSTEM_INSTRUCTION` and `GENUI_COORDINATION_INSTRUCTION` so models keep appending `next-replies` after finished reports, task summaries, and display-only `ui` cards (charts, tables, status, acceptance, provenance, or local `Copy`/`OpenUrl`/`Set` buttons), skipping only on trivial acknowledgments or submitting cards.
+
+### 中文摘要
+- **修复超长回合误吞建议**：单轮时间线超过 230 条回溯上限（`30 + 5 × 40`）且窗口内未发现交互式 GenUI 卡片时，不再因未触及原始 `user_message` 而保守清空合法 `next-replies`；仅在向前翻页显式报错且开启 `genUiAutoYield` 时保守退让并回退重试。
+- **收紧纯展示汇报提示词**：补充默认与 GenUI 协同提示词，明确要求模型在任务汇报、阶段总结及纯展示 `ui` 卡片（图表、表格、状态、Acceptance、Provenance 或本地 `Copy`/`OpenUrl`/`Set` 按钮）后继续输出 `next-replies`，仅在简单寒暄或已包含提交类交互卡片时省略。
+
 ## [0.3.1] - 2027-01-02
 
 ### Changed

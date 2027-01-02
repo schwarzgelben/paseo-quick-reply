@@ -36,7 +36,7 @@ Install from npm:
 ```sh
 paseo plugin install npm:paseo-suggested-replies
 # Or pin a specific version
-paseo plugin install npm:paseo-suggested-replies@0.3.1
+paseo plugin install npm:paseo-suggested-replies@0.3.2
 ```
 
 Or install from GitHub or a local checkout:
@@ -125,7 +125,7 @@ If the host fails to load valid settings (`status !== "ready"`), the server fail
 
 - **Excluded sessions**: Skips `background` agents, archived agents (`archivedAt != null`), subagents (`parentAgentId` / label `paseo.parent-agent-id`), sessions delegated by `paseo-bots` (label `paseo-bots.asked-by`), and `agent.open.before` requests where `purpose !== "interactive"`.
 - **Turn outcomes**: Only `agent.turn.after` with `outcome.kind === "completed"` populates suggestions; canceled or failed turns clear suggestions.
-- **History lookback limits**: Reads the latest 30 timeline entries (`tail`), walking back up to 5 older pages of 40 entries to locate the current turn boundary. If `genUiAutoYield` is `true` and older entries still remain without finding the original user message, the plugin conservatively returns no suggestions. Attachment recovery (`attached` status) walks back at most 2 older pages in total (counting pages already read for the current turn).
+- **History lookback limits**: Reads the latest 30 timeline entries (`tail`), walking back up to 5 older pages of 40 entries (230 entries total) to locate the current turn boundary and any earlier interactive GenUI cards. If an older-page fetch fails while `genUiAutoYield` is `true` and the turn boundary has not been reached, the plugin conservatively yields and retries via another live subscriber when available; once the lookback window completes cleanly without finding interactive cards, suggestions from the inspected window are kept even on turns longer than 230 entries. Attachment recovery (`attached` status) walks back at most 2 older pages in total (counting pages already read for the current turn).
 - **Recovery and access control**: Both `suggestions.watch` and `suggestions.dismiss` declare `workspace.read`. History recovery runs only for `idle` or `closed` eligible sessions; `agent.archive.after` clears all cached state. Every non-sanitized broadcast re-verifies agent visibility and eligibility per subscriber via `paseo.agents.ref(agentId).refresh()` and revokes access on denial.
 
 Release history: [CHANGELOG.md](CHANGELOG.md).
@@ -163,7 +163,7 @@ Release history: [CHANGELOG.md](CHANGELOG.md).
 ```sh
 paseo plugin install npm:paseo-suggested-replies
 # 或指定版本
-paseo plugin install npm:paseo-suggested-replies@0.3.1
+paseo plugin install npm:paseo-suggested-replies@0.3.2
 ```
 
 也可以从 GitHub 或当前本地克隆目录安装：
@@ -252,7 +252,7 @@ npm run check
 
 - **跳过范围**：不处理后台任务（`background`）、已归档会话（`archivedAt != null`）、子 Agent（`parentAgentId` 或标签 `paseo.parent-agent-id`）、`paseo-bots` 委派会话（标签 `paseo-bots.asked-by`）以及 `purpose !== "interactive"` 的会话打开请求。
 - **轮次结果**：仅当 `agent.turn.after` 的 `outcome.kind === "completed"` 时刷新建议；取消或失败轮次会清空建议。
-- **时间线回溯上限**：默认拉取尾部 30 条记录；为定位当前轮次边界，最多向前翻 5 页（每页 40 条）。开启 `genUiAutoYield` 且翻完上限仍存在更早记录但未找到原始用户消息时，插件保守退让不展示建议。恢复 `attached` 状态最多向前翻 2 页（计入前述已读页数）。
+- **时间线回溯上限**：默认拉取尾部 30 条记录；为定位当前轮次边界及前置交互式 GenUI 卡片，最多向前翻 5 页（每页 40 条，共 230 条）。开启 `genUiAutoYield` 且翻页拉取发生错误时，插件会保守退让并在有其他在线订阅者时回退重试；若正常扫描完 230 条窗口均未发现交互式卡片，即使该轮次超过 230 条，仍会保留当前回复中的有效建议。恢复 `attached` 状态最多向前翻 2 页（计入前述已读页数）。
 - **恢复与权限校验**：`suggestions.watch` 与 `suggestions.dismiss` 均声明 `workspace.read` 权限。历史恢复仅针对 `idle` 或 `closed` 状态的合规会话；会话归档（`agent.archive.after`）会清理全部缓存状态。每次广播非空状态前，服务端都会通过 `paseo.agents.ref(agentId).refresh()` 对每个订阅方复核可见性与资格，鉴权失败时撤销订阅并推送清空事件。
 
 版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。

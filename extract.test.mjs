@@ -148,10 +148,9 @@ test("parseCandidateLines matches extractReplies filtering rules", () => {
 test("buildSystemInstruction appends GenUI coordination only when genUiActive is true", () => {
   assert.equal(buildSystemInstruction(), SYSTEM_INSTRUCTION);
   assert.equal(buildSystemInstruction({ genUiActive: false }), SYSTEM_INSTRUCTION);
-  assert.equal(
-    buildSystemInstruction({ genUiActive: true }),
-    `${SYSTEM_INSTRUCTION}\n${GENUI_COORDINATION_INSTRUCTION}`,
-  );
+  const withGenUi = buildSystemInstruction({ genUiActive: true });
+  assert.equal(withGenUi, `${SYSTEM_INSTRUCTION}\n${GENUI_COORDINATION_INSTRUCTION}`);
+  assert.match(withGenUi, /display-only `ui` cards/);
 });
 
 test("isHideableUnclosedBlock hides streaming next-replies including partial closing fences", () => {

@@ -6,10 +6,10 @@ export const MAX_SUGGESTION_LEN = 120;
 export const PROMPT_TAG = "[paseo-suggested-replies]";
 
 export const SYSTEM_INSTRUCTION = `${PROMPT_TAG}
-End final replies with a \`${FENCE_LANG}\` fenced block of 1-3 brief, actionable next user prompts (one plain line each, user's language, no markdown/secrets). Skip on simple acknowledgments or when no concrete next step exists.`;
+End final replies with a \`${FENCE_LANG}\` fenced block of 1-3 brief, actionable follow-up user prompts (one plain line each, user's language, no markdown/secrets). Even after a finished report or task summary, include likely follow-ups (e.g. verify, inspect remaining items, or proceed to a related check); skip only on trivial acknowledgments.`;
 
 export const GENUI_COORDINATION_INSTRUCTION =
-  `When replying with a \`ui\` block: omit \`FollowUps\` inside \`ui\` and put follow-up prompts in \`${FENCE_LANG}\` instead; skip \`${FENCE_LANG}\` if the \`ui\` block already asks for user submission via Form, Plan, Decision, Findings, or Send buttons.`;
+  `When replying with a \`ui\` block: omit \`FollowUps\` inside \`ui\` and still end with \`${FENCE_LANG}\` after display-only \`ui\` cards (including reports, tables, charts, status, acceptance, provenance, or local Copy/OpenUrl/Set buttons); skip \`${FENCE_LANG}\` only if the \`ui\` block already asks for user submission via Form, Plan, Decision, Findings, or Send/Queue buttons.`;
 
 export function buildSystemInstruction(options?: { genUiActive?: boolean }): string {
   return options?.genUiActive

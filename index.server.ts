@@ -169,10 +169,10 @@ function resolveTurnSuggestions(
   entries: readonly TimelineEntry[],
   turnId: string | null,
   { genUiAutoYield, genUiFollowUpsFallback }: SuggestedRepliesPreferences,
-  hasOlder: boolean,
+  olderLookbackFailed: boolean,
 ): StoredSuggestions | null {
   const { userIndex, latestUserIndex, end } = findOriginalTurn(entries);
-  if (genUiAutoYield && hasOlder && userIndex < 0) return null;
+  if (genUiAutoYield && olderLookbackFailed && userIndex < 0) return null;
 
   const latest = entries.slice(latestUserIndex + 1);
   const slice =
@@ -485,8 +485,9 @@ export default function contribute(server: PluginServerContext) {
       let olderPageRequestFailed = false;
 
       // Walk older pages within a bounded budget to locate the current turn boundary and any
-      // earlier interactive GenUI cards. Explicit pagination errors allow subscriber fallback;
-      // budget exhaustion or cursor stalls yield conservatively without retrying.
+      // earlier interactive GenUI cards. Explicit pagination errors yield conservatively and
+      // allow subscriber fallback; budget exhaustion or cursor stalls resolve against the
+      // inspected window so long turns with display-only cards keep their suggestions.
       while (
         hasOlder &&
         cursor != null &&
@@ -510,7 +511,7 @@ export default function contribute(server: PluginServerContext) {
         cursor = older.startCursor === cursor ? null : older.startCursor ?? null;
       }
 
-      const resolved = resolveTurnSuggestions(combinedEntries, turnId, prefs, hasOlder);
+      const resolved = resolveTurnSuggestions(combinedEntries, turnId, prefs, olderPageRequestFailed);
       // Only explicit next-replies blocks establish attachment, even when hidden by a card.
       const newlyAttached =
         !attachedAgents.has(agentId) && hasAttachedSignalInEntries(combinedEntries);

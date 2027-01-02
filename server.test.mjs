@@ -2205,7 +2205,7 @@ test("newly excluded agent receives empty payload on first watch and clears stal
   await harness.cleanup();
 });
 
-test("long turns walk older pages for earlier GenUI Form and conservatively yield when turn boundary is incomplete", async () => {
+test("long turns walk older pages for earlier GenUI Form and keep suggestions past budget unless lookback fails", async () => {
   // 1. 112-entry turn: 1 user_message + 1 Form + 109 tool_calls + 1 assistant_message with next-replies.
   const harness1 = createHarness();
   const agent1 = "agent-m6-112";
@@ -2272,8 +2272,8 @@ test("long turns walk older pages for earlier GenUI Form and conservatively yiel
   unsub1();
   await harness1.cleanup();
 
-  // 2. Incomplete boundary cases (budget exceeded > 230 entries, older page error, stalled cursor):
-  // conservatively yield while genUiAutoYield is on, but still allow extraction if auto-yield is disabled.
+  // 2. Ultra-long turn (> 230 entries) with display-only GenUI cards keeps next-replies
+  // when pagination finishes its lookback budget cleanly or stalls without error.
   const all260 = [
     { turnId: "t-260", seqEnd: 1, item: { type: "user_message", text: "Huge turn" } },
     ...Array.from({ length: 258 }, (_, idx) => ({
@@ -2287,14 +2287,13 @@ test("long turns walk older pages for earlier GenUI Form and conservatively yiel
       item: {
         type: "assistant_message",
         messageId: "msg-260",
-        text: "Done.\n\n```next-replies\nConservative yield\n```",
+        text: 'Summary.\n\n```ui\nCard("Report", [Metric("Speedup", "217x")])\n```\n\n```next-replies\nKeep long-turn reply\n```',
       },
     },
   ];
 
   for (const [label, opts] of [
     ["budget-exceeded", {}],
-    ["older-error", { failBefore: true }],
     ["stalled-cursor", { stallCursor: true }],
   ]) {
     const h = createHarness();
@@ -2304,13 +2303,28 @@ test("long turns walk older pages for earlier GenUI Form and conservatively yiel
       { paseo: makePagedPaseo(all260, opts), push: (ev) => evs.push(ev) },
     );
     await setImmediate();
-    assert.deepEqual(evs.at(-1).items, [], `Expected conservative yield for ${label}`);
+    assert.deepEqual(evs.at(-1).items, ["Keep long-turn reply"], `Expected suggestions kept for ${label}`);
     assert.equal(evs.at(-1).attached, true, `Expected attached preserved for ${label}`);
+    u();
+    await h.cleanup();
+  }
 
-    // Disabling genUiAutoYield lets suggestions through.
+  // 3. Explicit older-page pagination error still yields conservatively while genUiAutoYield is on,
+  // and allows extraction when auto-yield is disabled.
+  {
+    const h = createHarness();
+    const evs = [];
+    const u = await h.watch(
+      { agentId: "agent-m6-older-error" },
+      { paseo: makePagedPaseo(all260, { failBefore: true }), push: (ev) => evs.push(ev) },
+    );
+    await setImmediate();
+    assert.deepEqual(evs.at(-1).items, [], "Expected conservative yield on older-page error");
+    assert.equal(evs.at(-1).attached, true, "Expected attached preserved on older-page error");
+
     h.setPreferences({ genUiAutoYield: false });
     await setImmediate();
-    assert.deepEqual(evs.at(-1).items, ["Conservative yield"], `Expected items when auto-yield off for ${label}`);
+    assert.deepEqual(evs.at(-1).items, ["Keep long-turn reply"], "Expected items when auto-yield off on older-page error");
     u();
     await h.cleanup();
   }
