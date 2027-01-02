@@ -67,7 +67,7 @@ test("shouldHideNextRepliesBlock hides streaming and valid closed agent blocks o
   );
 });
 
-test("shouldShowTabShortcut hides Tab hint on touch mobile platforms", () => {
+test("shouldShowTabShortcut hides Tab hint on touch mobile platforms and when cycling is disabled", () => {
   assert.equal(
     shouldShowTabShortcut({ platform: "web", canTabCycle: true, idx: 0, nextTabIdx: 0 }),
     true,
@@ -75,6 +75,10 @@ test("shouldShowTabShortcut hides Tab hint on touch mobile platforms", () => {
   assert.equal(
     shouldShowTabShortcut({ platform: "macos", canTabCycle: true, idx: 1, nextTabIdx: 1 }),
     true,
+  );
+  assert.equal(
+    shouldShowTabShortcut({ platform: "web", canTabCycle: false, idx: 0, nextTabIdx: 0 }),
+    false,
   );
   assert.equal(
     shouldShowTabShortcut({ platform: "web", canTabCycle: true, idx: 0, nextTabIdx: 1 }),
@@ -133,7 +137,7 @@ test("shouldShowStatusDot respects enabled, setting toggle, and attachment/runni
   );
 });
 
-// Render the registered footer with a small hook host so agent keys and effect cleanup are exercised.
+// Minimal hook host so the real client footer exercises React keys, effects, and cleanup.
 let currentInstance;
 
 function depsChanged(prev, next) {
@@ -359,7 +363,10 @@ async function loadClientContribute() {
               const c = state().composers.get(agentId);
               return c ? [c] : [];
             };
-            export const useRpc = () => async () => true;
+            export const useRpc = (contract) => async (input) => {
+              state().rpcCalls.push({ name: contract.name, input });
+              return true;
+            };
             export const useSettings = () => state().settings;
             export const useSubscription = (_contract, input, onEvent) => {
               state().onSubRender(input.agentId, onEvent);
@@ -414,19 +421,47 @@ async function loadClientContribute() {
 
 const contribute = await loadClientContribute();
 
-function collectSuggestionButtons(tree, out = []) {
+function findNodes(tree, predicate, out = []) {
   if (!tree || typeof tree !== "object") return out;
   if (Array.isArray(tree)) {
-    for (const item of tree) collectSuggestionButtons(item, out);
+    for (const item of tree) findNodes(item, predicate, out);
     return out;
   }
-  if (tree.type === "Pressable" && typeof tree.props.accessibilityState?.selected === "boolean") {
-    out.push(tree);
-  }
+  if (predicate(tree)) out.push(tree);
   if (tree.props?.children !== undefined) {
-    collectSuggestionButtons(tree.props.children, out);
+    findNodes(tree.props.children, predicate, out);
   }
   return out;
+}
+
+function collectSuggestionButtons(tree) {
+  return findNodes(
+    tree,
+    (node) =>
+      node.type === "Pressable" && typeof node.props.accessibilityState?.selected === "boolean",
+  );
+}
+
+function findDismissButton(tree) {
+  return findNodes(
+    tree,
+    (node) =>
+      node.type === "Pressable" &&
+      node.props.accessibilityRole === "button" &&
+      node.props.accessibilityState === undefined &&
+      typeof node.props.onPress === "function",
+  )[0];
+}
+
+function findAccessibleStatusIndicators(tree) {
+  return findNodes(
+    tree,
+    (node) =>
+      node.props?.accessible === true &&
+      node.props?.accessibilityRole === "text" &&
+      typeof node.props?.accessibilityLabel === "string" &&
+      node.props.accessibilityLabel.length > 0,
+  );
 }
 
 function createClientFixture(t) {
@@ -447,6 +482,7 @@ function createClientFixture(t) {
     composers: new Map(),
     scopes: new Map(),
     actionHandlers: new Map(),
+    rpcCalls: [],
     subscriptionStatus: { status: "live" },
     settings: {
       status: "ready",
@@ -527,143 +563,167 @@ function createClientFixture(t) {
   };
 }
 
-test("SuggestedRepliesFooter preserves hand-typed drafts, isolates agent switches, and clears on subscription close", (t) => {
-  const fixture = createClientFixture(t);
-  const { renderFor } = fixture;
-  assert.equal(fixture.codeBlockRegistrations.length, 1);
+function makeTurnEvent(agentId, overrides = {}) {
+  return {
+    agentId,
+    turnKey: "turn-1",
+    items: ["Run tests", "Show diff"],
+    attached: true,
+    enabled: true,
+    showStatusDot: true,
+    ...overrides,
+  };
+}
 
-  const composerA = fixture.makeComposer("先别提交\nRun tests");
+test("SuggestedRepliesFooter preserves hand-typed drafts and restores verbatim text on Shift+click toggle-off", (t) => {
+  const fixture = createClientFixture(t);
+  const composer = fixture.makeComposer("先别提交\nRun tests");
+  fixture.sdkState.composers.set("agent-a", composer);
+  fixture.sdkState.agents.set("agent-a", { status: "idle" });
+
+  fixture.renderFor("agent-a");
+  const firstTurn = makeTurnEvent("agent-a");
+  fixture.emit(firstTurn);
+  let tree = fixture.renderFor("agent-a");
+
+  const chips = () => collectSuggestionButtons(tree);
+  assert.equal(chips().length, 2);
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
+
+  // Clicking a suggestion appends below hand-typed text even when its last line matches another candidate.
+  chips()[1].props.onPress({ shiftKey: false });
+  assert.equal(composer.prompt, "先别提交\nRun tests\nShow diff");
+
+  // Closing an idle agent keeps selection editable and exposes an accessible status indicator.
+  fixture.sdkState.agents.set("agent-a", { status: "closed" });
+  fixture.emit({ ...firstTurn, items: [...firstTurn.items] });
+  tree = fixture.renderFor("agent-a");
+  assert.equal(chips()[1].props.accessibilityState.selected, true);
+  assert.equal(findAccessibleStatusIndicators(tree).length, 1);
+
+  // Switching chips replaces only the appended suffix while keeping the hand-typed line intact.
+  chips()[0].props.onPress({ shiftKey: false });
+  assert.equal(composer.prompt, "先别提交\nRun tests\nRun tests");
+
+  // Toggling off via Shift+click restores CRLF and trailing whitespace verbatim.
+  const verbatimDraft = "a\r\nb\r\n\r\n   ";
+  composer.prompt = verbatimDraft;
+  fixture.emit(makeTurnEvent("agent-a", { turnKey: "turn-2" }));
+  tree = fixture.renderFor("agent-a");
+  chips()[0].props.onPress({ shiftKey: false });
+  assert.equal(composer.prompt, `${verbatimDraft}\nRun tests`);
+  tree = fixture.renderFor("agent-a");
+  chips()[0].props.onPress({ shiftKey: true });
+  assert.equal(composer.prompt, verbatimDraft);
+});
+
+test("SuggestedRepliesFooter supports Tab cycling on empty drafts, drops provenance on manual edit, and yields after a single option", (t) => {
+  const fixture = createClientFixture(t);
+  const composer = fixture.makeComposer("");
+  fixture.sdkState.composers.set("agent-tab", composer);
+  fixture.sdkState.agents.set("agent-tab", { status: "idle" });
+
+  fixture.renderFor("agent-tab");
+  fixture.emit(makeTurnEvent("agent-tab"));
+  fixture.renderFor("agent-tab");
+
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
+  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
+  assert.equal(composer.prompt, "Run tests");
+  fixture.renderFor("agent-tab");
+
+  // Manual edits drop plugin provenance even if the typed text equals a candidate.
+  composer.prompt = "Show diff";
+  fixture.renderFor("agent-tab");
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
+  assert.deepEqual(fixture.sdkState.actionHandlers.get("cycle-reply").handler(), {
+    handled: false,
+  });
+
+  // A single-item turn inserts once on Tab, then releases Tab back to normal navigation.
+  composer.prompt = "";
+  fixture.emit(makeTurnEvent("agent-tab", { turnKey: "turn-single", items: ["Only option"] }));
+  fixture.renderFor("agent-tab");
+  const cycle = fixture.sdkState.actionHandlers.get("cycle-reply").handler;
+  cycle();
+  assert.equal(composer.prompt, "Only option");
+  assert.deepEqual(cycle(), { handled: false });
+  fixture.renderFor("agent-tab");
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
+
+  composer.prompt = "";
+  fixture.renderFor("agent-tab");
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
+});
+
+test("SuggestedRepliesFooter isolates state across agent switches and clears on subscription close", (t) => {
+  const fixture = createClientFixture(t);
+  const composerA = fixture.makeComposer("");
   const composerB = fixture.makeComposer("Draft on B");
   fixture.sdkState.composers.set("agent-a", composerA);
   fixture.sdkState.composers.set("agent-b", composerB);
   fixture.sdkState.agents.set("agent-a", { status: "idle" });
   fixture.sdkState.agents.set("agent-b", { status: "idle" });
 
-  // Mount agent-a and deliver candidates including "Run tests" (which matches user's hand-typed last line).
-  renderFor("agent-a");
-  const firstTurn = {
-    agentId: "agent-a",
-    turnKey: "turn-1",
-    items: ["Run tests", "Show diff"],
-    attached: true,
-    enabled: true,
-    showStatusDot: true,
-  };
-  fixture.emit(firstTurn);
-  let tree = renderFor("agent-a");
+  fixture.renderFor("agent-a");
+  fixture.emit(makeTurnEvent("agent-a"));
+  let tree = fixture.renderFor("agent-a");
+  assert.equal(collectSuggestionButtons(tree).length, 2);
 
-  // Clicking "Show diff" preserves user's hand-typed "Run tests" line and appends below it.
-  const chips = () => collectSuggestionButtons(tree);
-  assert.equal(chips().length, 2);
-  assert.equal(fixture.sdkState.scopes.get("suggestions"), false); // custom draft disables Tab
-  chips()[1].props.onPress({ shiftKey: false });
-  assert.equal(composerA.prompt, "先别提交\nRun tests\nShow diff");
-  // Closing an idle agent keeps its subscription live and the selected suffix editable.
-  fixture.sdkState.agents.set("agent-a", { status: "closed" });
-  fixture.emit({ ...firstTurn, items: [...firstTurn.items] });
-  tree = renderFor("agent-a");
-  assert.equal(chips()[1].props.accessibilityState.selected, true);
-  const statusDot = tree.props.children.at(-1).props.children;
-  assert.equal(statusDot.props.accessibilityRole, "text");
-  assert.equal(statusDot.props.accessible, true);
-
-  // Switching to "Run tests" replaces only the appended suffix; hand-typed line remains intact.
-  chips()[0].props.onPress({ shiftKey: false });
-  assert.equal(composerA.prompt, "先别提交\nRun tests\nRun tests");
-  tree = renderFor("agent-a");
-
-  // Toggling off with Shift+click restores verbatim CRLF + trailing spaces draft on a fresh turn.
-  const verbatimDraft = "a\r\nb\r\n\r\n   ";
-  composerA.prompt = verbatimDraft;
-  fixture.emit({
-    agentId: "agent-a",
-    turnKey: "turn-2",
-    items: ["Run tests", "Show diff"],
-    attached: true,
-    enabled: true,
-    showStatusDot: true,
-  });
-  tree = renderFor("agent-a");
-  chips()[0].props.onPress({ shiftKey: false });
-  assert.equal(composerA.prompt, `${verbatimDraft}\nRun tests`);
-  tree = renderFor("agent-a");
-  chips()[0].props.onPress({ shiftKey: true });
-  assert.equal(composerA.prompt, verbatimDraft);
-  tree = renderFor("agent-a");
-
-  // Empty composer supports Tab cycling; hand-typed text identical to a candidate declines Tab.
-  composerA.prompt = "";
-  tree = renderFor("agent-a");
-  assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
-  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
-  assert.equal(composerA.prompt, "Run tests");
-  tree = renderFor("agent-a");
-
-  composerA.prompt = "Show diff"; // manual edit drops plugin provenance
-  tree = renderFor("agent-a");
-  assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
-  assert.deepEqual(fixture.sdkState.actionHandlers.get("cycle-reply").handler(), {
-    handled: false,
-  });
-
-  // Switching to agent-b immediately remounts via key={agentId} with zero stale agent-a chips.
-  tree = renderFor("agent-b");
-  assert.equal(chips().length, 0);
+  // Switching to agent-b remounts via key={agentId} without leaking agent-a chips.
+  tree = fixture.renderFor("agent-b");
+  assert.equal(collectSuggestionButtons(tree).length, 0);
   assert.equal(composerB.prompt, "Draft on B");
 
-  // Tab inserts a lone suggestion once, then yields to normal keyboard navigation.
-  fixture.emit({
-    agentId: "agent-b",
-    turnKey: "turn-b1",
-    items: ["Option B"],
-    attached: true,
-    enabled: true,
-    showStatusDot: true,
-  });
-  tree = renderFor("agent-b");
-  assert.equal(chips().length, 1);
-  composerB.prompt = "";
-  tree = renderFor("agent-b");
-  const cycle = fixture.sdkState.actionHandlers.get("cycle-reply").handler;
-  cycle();
-  assert.equal(composerB.prompt, "Option B");
-  assert.deepEqual(cycle(), { handled: false });
-  tree = renderFor("agent-b");
-  assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
-  composerB.prompt = "";
-  tree = renderFor("agent-b");
-  assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
+  fixture.emit(makeTurnEvent("agent-b", { turnKey: "turn-b1", items: ["Option B"] }));
+  tree = fixture.renderFor("agent-b");
+  assert.equal(collectSuggestionButtons(tree).length, 1);
 
   fixture.sdkState.subscriptionStatus = { status: "closed" };
-  tree = renderFor("agent-b");
-  assert.equal(chips().length, 0);
+  tree = fixture.renderFor("agent-b");
+  assert.equal(collectSuggestionButtons(tree).length, 0);
   assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
+});
 
-  // Disabling via event unregisters the code block renderer; re-enabling re-registers it.
-  fixture.sdkState.subscriptionStatus = { status: "live" };
-  fixture.emit({
-    agentId: "agent-b",
-    turnKey: "turn-b2",
-    items: [],
-    attached: false,
-    enabled: false,
-    showStatusDot: true,
-  });
+test("SuggestedRepliesFooter dismisses active turn suggestions and sends dismiss RPC", (t) => {
+  const fixture = createClientFixture(t);
+  fixture.sdkState.composers.set("agent-dismiss", fixture.makeComposer(""));
+  fixture.sdkState.agents.set("agent-dismiss", { status: "idle" });
+
+  fixture.renderFor("agent-dismiss");
+  fixture.emit(makeTurnEvent("agent-dismiss", { turnKey: "turn-dismiss" }));
+  let tree = fixture.renderFor("agent-dismiss");
+
+  const dismissButton = findDismissButton(tree);
+  assert.ok(dismissButton, "dismiss button should be rendered alongside chips");
+  dismissButton.props.onPress();
+
+  tree = fixture.renderFor("agent-dismiss");
+  assert.equal(collectSuggestionButtons(tree).length, 0);
+  assert.deepEqual(fixture.sdkState.rpcCalls, [
+    {
+      name: "suggestions.dismiss",
+      input: { agentId: "agent-dismiss", turnKey: "turn-dismiss" },
+    },
+  ]);
+});
+
+test("client contribution toggles the next-replies code block renderer with enabled state", (t) => {
+  const fixture = createClientFixture(t);
+  fixture.sdkState.agents.set("agent-toggle", { status: "idle" });
+  assert.equal(fixture.codeBlockRegistrations.length, 1);
+
+  fixture.renderFor("agent-toggle");
+  fixture.emit(makeTurnEvent("agent-toggle", { items: [], attached: false, enabled: false }));
   assert.equal(fixture.codeBlockRegistrations[0].stopped, true);
-  fixture.emit({
-    agentId: "agent-b",
-    turnKey: "turn-b3",
-    items: ["Back online"],
-    attached: true,
-    enabled: true,
-    showStatusDot: true,
-  });
+
+  fixture.emit(makeTurnEvent("agent-toggle", { turnKey: "turn-reopen", items: ["Back online"], enabled: true }));
   assert.equal(fixture.codeBlockRegistrations.length, 2);
+  assert.equal(fixture.codeBlockRegistrations[1].stopped, false);
 });
 
 test("SuggestedRepliesFooter preserves Tab cycling and chip replacement across delayed A -> B -> A echoes", (t) => {
   const fixture = createClientFixture(t);
-  // Delayed-echo composer: setPrompt records queued writes without updating composer.prompt yet.
   const queuedEchoes = [];
   const delayedComposer = {
     prompt: "",
@@ -677,29 +737,21 @@ test("SuggestedRepliesFooter preserves Tab cycling and chip replacement across d
 
   const renderDelay = () => fixture.renderFor("agent-delay");
   renderDelay();
-  fixture.emit({
-    agentId: "agent-delay",
-    turnKey: "turn-delay",
-    items: ["Run tests", "Show diff"],
-    attached: true,
-    enabled: true,
-    showStatusDot: true,
-  });
+  fixture.emit(makeTurnEvent("agent-delay", { turnKey: "turn-delay" }));
   let tree = renderDelay();
 
   // Press Tab three times before any echo arrives: Run tests -> Show diff -> Run tests.
-  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
-  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
-  fixture.sdkState.actionHandlers.get("cycle-reply").handler();
+  const cycle = fixture.sdkState.actionHandlers.get("cycle-reply").handler;
+  cycle();
+  cycle();
+  cycle();
   assert.deepEqual(queuedEchoes, ["Run tests", "Show diff", "Run tests"]);
 
-  // Deliver all three delayed echoes in order.
   for (const echo of queuedEchoes) {
     delayedComposer.prompt = echo;
     tree = renderDelay();
   }
 
-  // Provenance must survive: Tab scope stays active and clicking Show diff replaces instead of appending.
   assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
   const chips = collectSuggestionButtons(tree);
   queuedEchoes.length = 0;

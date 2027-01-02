@@ -6,7 +6,6 @@ import path from "node:path";
 import {
   assertClientImportsSafe,
   collectModuleSpecifiers,
-  isSourceFile,
   isTestFile,
   walkSourceFiles,
 } from "./scripts/verify-package.mjs";
@@ -39,64 +38,56 @@ test("collectModuleSpecifiers unwraps parenthesized, comma, asserted, concatenat
 
   assert.throws(
     () => assertClientImportsSafe("a.ts", 'import(("node:fs"));'),
-    /imports Node built-in module "node:fs"/,
+    /built-in.*node:fs/i,
   );
   assert.throws(
     () => assertClientImportsSafe("b.ts", 'require("node:" + "path");'),
-    /imports Node built-in module "node:path"/,
+    /built-in.*node:path/i,
   );
   assert.throws(
     () => assertClientImportsSafe("b2.cts", '(0, require)("node:fs");'),
-    /imports Node built-in module "node:fs"/,
+    /built-in.*node:fs/i,
   );
   assert.throws(
     () => assertClientImportsSafe("c.ts", "import(dynamicMod);"),
-    /non-static dynamic import\/require/,
+    /non-static/i,
   );
   assert.throws(
     () => assertClientImportsSafe("c2.cts", "(0, require)(dynamicMod);"),
-    /non-static dynamic import\/require/,
+    /non-static/i,
   );
   assert.doesNotThrow(() =>
     assertClientImportsSafe("clean.ts", 'import { z } from "zod"; export const x = 1;'),
   );
 });
 
-test("source enumeration covers .mts/.cts and excludes all test/spec files and directories consistently", () => {
-  assert.equal(isSourceFile("shared/util.mts"), true);
-  assert.equal(isSourceFile("shared/util.cts"), true);
-  assert.equal(isSourceFile("shared/util.ts"), true);
-  assert.equal(isSourceFile("shared/readme.md"), false);
-
-  assert.equal(isTestFile("shared/foo.test.ts"), true);
-  assert.equal(isTestFile("shared/foo.test.mjs"), true);
-  assert.equal(isTestFile("shared/foo.spec.js"), true);
-  assert.equal(isTestFile("shared/foo.spec.mts"), true);
-  assert.equal(isTestFile("shared/__tests__/helper.ts"), true);
+test("source enumeration covers .ts/.mts/.cts and excludes non-source and test/spec paths", () => {
+  // Windows path separators and top-level test directories used by tarball verification.
+  assert.equal(isTestFile("shared\\foo.test.ts"), true);
   assert.equal(isTestFile("tests/helper.ts"), true);
-  assert.equal(isTestFile("shared/test/foo.ts"), true);
-  assert.equal(isTestFile("shared/test.mjs"), true);
-  assert.equal(isTestFile("shared/test-parser.js"), true);
-  assert.equal(isTestFile("shared/spec_helper.ts"), true);
   assert.equal(isTestFile("shared/selection.ts"), false);
 
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "qr-verify-pkg-"));
   try {
     mkdirSync(path.join(tmpDir, "shared", "__tests__"), { recursive: true });
     mkdirSync(path.join(tmpDir, "shared", "test"), { recursive: true });
+    writeFileSync(path.join(tmpDir, "shared", "runtime.ts"), "export const t = 0;\n");
     writeFileSync(path.join(tmpDir, "shared", "runtime.mts"), "export const a = 1;\n");
     writeFileSync(path.join(tmpDir, "shared", "runtime.cts"), "export const b = 2;\n");
-    writeFileSync(path.join(tmpDir, "shared", "leak.test.ts"), "export const t = 1;\n");
+    writeFileSync(path.join(tmpDir, "shared", "readme.md"), "# docs\n");
+    writeFileSync(path.join(tmpDir, "shared", "leak.test.ts"), "export const x = 1;\n");
     writeFileSync(path.join(tmpDir, "shared", "leak.spec.js"), "export const s = 1;\n");
+    writeFileSync(path.join(tmpDir, "shared", "leak.spec.mts"), "export const sm = 1;\n");
     writeFileSync(path.join(tmpDir, "shared", "test.mjs"), "export const m = 1;\n");
     writeFileSync(path.join(tmpDir, "shared", "test-parser.js"), "export const p = 1;\n");
+    writeFileSync(path.join(tmpDir, "shared", "spec_helper.ts"), "export const h = 1;\n");
     writeFileSync(path.join(tmpDir, "shared", "test", "foo.ts"), "export const f = 1;\n");
     writeFileSync(path.join(tmpDir, "shared", "__tests__", "unit.ts"), "export const u = 1;\n");
 
     const found = walkSourceFiles(path.join(tmpDir, "shared"), "shared")
       .map((p) => p.replaceAll("\\", "/"))
       .sort();
-    assert.deepEqual(found, ["shared/runtime.cts", "shared/runtime.mts"]);
+    assert.deepEqual(found, ["shared/runtime.cts", "shared/runtime.mts", "shared/runtime.ts"]);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

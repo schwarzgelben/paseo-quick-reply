@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { MAX_SUGGESTIONS } from "./shared/extract.ts";
 import {
   collectUiSpecsFromSlice,
   extractGenUiFollowUps,
@@ -80,7 +81,9 @@ test("extractUiSpecsFromMarkdown matches indented ui fence inside list items", (
     '    Card("Indented", [Form([])])',
     "    ```",
   ].join("\n");
-  assert.equal(hasInteractiveGenUi(extractUiSpecsFromMarkdown(md)), true);
+  const specs = extractUiSpecsFromMarkdown(md);
+  assert.deepEqual(specs, ['    Card("Indented", [Form([])])']);
+  assert.equal(hasInteractiveGenUi(specs), true);
 });
 
 test("isInteractiveGenUiSpec detects reply-submitting components and feedback flags", () => {
@@ -123,11 +126,15 @@ test("isInteractiveGenUiSpec does not false-positive on display cards, FollowUps
 });
 
 test("extractGenUiFollowUps extracts static literals, named prompts, and top-level bindings safely", () => {
+  const overflowPrompts = Array.from(
+    { length: MAX_SUGGESTIONS + 1 },
+    (_, i) => `Prompt ${i + 1}`,
+  );
   assert.deepEqual(
     extractGenUiFollowUps([
-      'Card("A", [FollowUps(["Run tests", "Show diff", "Commit changes", "Fourth ignored"], note: true)])',
+      `Card("A", [FollowUps(${JSON.stringify(overflowPrompts)}, note: true)])`,
     ]),
-    ["Run tests", "Show diff", "Commit changes"],
+    overflowPrompts.slice(0, MAX_SUGGESTIONS),
   );
 
   assert.deepEqual(
@@ -153,7 +160,6 @@ test("extractGenUiFollowUps extracts static literals, named prompts, and top-lev
 });
 
 test("extractGenUiFollowUps ignores multiline block comments, multiline chained expressions, and commented member calls", () => {
-  // Block comment containing an assignment must not override real top-level binding.
   assert.deepEqual(
     extractGenUiFollowUps([
       'x = ["Real option"]\n/*\nx = ["Commented option"]\n*/\nCard("A", [FollowUps(x)])',
@@ -161,71 +167,22 @@ test("extractGenUiFollowUps ignores multiline block comments, multiline chained 
     ["Real option"],
   );
 
-  // Dynamic chained expressions on inline arrays or bindings must be rejected.
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'Card("B", [FollowUps(["Raw item"].map(f))])',
-    ]),
-    [],
-  );
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'x = ["Initial"]\nx = ["Raw item"].map(f)\nCard("C", [FollowUps(x)])',
-    ]),
-    [],
-  );
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'x = ["Initial"]\nx = computePrompts()\nCard("D", [FollowUps(x)])',
-    ]),
-    [],
-  );
+  const rejectedSpecs = [
+    'Card("B", [FollowUps(["Raw item"].map(f))])',
+    'x = ["Initial"]\nx = ["Raw item"].map(f)\nCard("C", [FollowUps(x)])',
+    'x = ["Initial"]\nx = computePrompts()\nCard("D", [FollowUps(x)])',
+    'x = ["Raw"]\n  .map(f)\nCard("E", [FollowUps(x)])',
+    'x = ["Initial"]\nx = ["Raw"]\n  /* chain */\n  ?.concat(more)\nCard("F", [FollowUps(x)])',
+    'x = ["Raw"]\n === other ? ["One"] : ["Two"]\nCard("F2", [FollowUps(x)])',
+    'x = ["Raw"]\n  /* op */\n  - 1\nCard("F3", [FollowUps(x)])',
+    'x = ["Raw"]\n  instanceof Array\nCard("F4", [FollowUps(x)])',
+    'Card("G", [Text(obj./* comment */FollowUps(["raw"]))])',
+    'Card("H", [Text(obj.\n// comment\nFollowUps(["raw"]))])',
+  ];
 
-  // Multiline chained, comparison, and arithmetic continuation expressions must be rejected.
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'x = ["Raw"]\n  .map(f)\nCard("E", [FollowUps(x)])',
-    ]),
-    [],
-  );
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'x = ["Initial"]\nx = ["Raw"]\n  /* chain */\n  ?.concat(more)\nCard("F", [FollowUps(x)])',
-    ]),
-    [],
-  );
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'x = ["Raw"]\n === other ? ["One"] : ["Two"]\nCard("F2", [FollowUps(x)])',
-    ]),
-    [],
-  );
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'x = ["Raw"]\n  /* op */\n  - 1\nCard("F3", [FollowUps(x)])',
-    ]),
-    [],
-  );
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'x = ["Raw"]\n  instanceof Array\nCard("F4", [FollowUps(x)])',
-    ]),
-    [],
-  );
-
-  // Member calls separated by comments must not be treated as top-level FollowUps().
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'Card("G", [Text(obj./* comment */FollowUps(["raw"]))])',
-    ]),
-    [],
-  );
-  assert.deepEqual(
-    extractGenUiFollowUps([
-      'Card("H", [Text(obj.\n// comment\nFollowUps(["raw"]))])',
-    ]),
-    [],
-  );
+  for (const spec of rejectedSpecs) {
+    assert.deepEqual(extractGenUiFollowUps([spec]), [], `Expected rejected: ${spec}`);
+  }
 });
 
 test("collectUiSpecsFromSlice reads assistant ui fences and verifies genui pluginId on plugin blocks", () => {
@@ -269,7 +226,9 @@ test("collectUiSpecsFromSlice reads assistant ui fences and verifies genui plugi
     },
   ]);
 
-  assert.equal(specs.length, 2);
-  assert.equal(specs[0], 'Card("From tool", [Plan([{title: "A"}])])');
+  assert.deepEqual(specs, [
+    'Card("From tool", [Plan([{title: "A"}])])',
+    'Card("Summary", [Metric("Tests", "10")])',
+  ]);
   assert.equal(hasInteractiveGenUi(specs), true);
 });
