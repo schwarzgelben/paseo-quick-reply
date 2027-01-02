@@ -1,19 +1,19 @@
 # Suggested Replies for Paseo
 
-[![npm version](https://img.shields.io/npm/v/paseo-quick-reply)](https://www.npmjs.com/package/paseo-quick-reply)
+[![npm version](https://img.shields.io/npm/v/paseo-suggested-replies)](https://www.npmjs.com/package/paseo-suggested-replies)
 [![GitHub Release](https://img.shields.io/github/v/release/schwarzgelben/paseo-suggested-replies)](https://github.com/schwarzgelben/paseo-suggested-replies/releases)
 [![CI](https://github.com/schwarzgelben/paseo-suggested-replies/actions/workflows/ci.yml/badge.svg)](https://github.com/schwarzgelben/paseo-suggested-replies/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 English | [简体中文](#中文说明)
 
-A zero-runtime-dependency [Paseo](https://paseo.sh) plugin (`id: quick-reply`) that displays up to 3 follow-up reply suggestions above the composer after each completed interactive turn, reducing repetitive typing of common next steps.
+A zero-runtime-dependency [Paseo](https://paseo.sh) plugin (`id: suggested-replies`) that displays up to 3 follow-up reply suggestions above the composer after each completed interactive turn, reducing repetitive typing of common next steps.
 
 ![A suggested reply selected in the Paseo composer](assets/screenshot.png)
 
 ## Core Features
 
-- **No extra model calls or network requests**: On `agent.open.before`, appends a short `[paseo-quick-reply]` instruction via `appendSystemPrompt` so the active model emits a trailing `next-replies` fenced block in the user's language.
+- **No extra model calls or network requests**: On `agent.open.before`, appends a short `[paseo-suggested-replies]` instruction via `appendSystemPrompt` so the active model emits a trailing `next-replies` fenced block in the user's language.
 - **Draft-preserving composer editing**: Clicking a chip inserts it into an empty composer or appends it on a new line below your typed draft; subsequent clicks swap only the plugin-managed selection. `Shift`-click or long-press (`320ms`) toggles multi-selection, joining items with `\n` in selection order and restoring the original draft verbatim when all selections are toggled off.
 - **Context-aware `Tab` cycling**: Registers action `cycle-reply` bound to `Tab` under scope `suggestions` (active only when no hand-typed draft is present and at most one suggestion is selected). On web, `Tab` declines when focus is inside a terminal or an unrelated form input.
 - **Hidden `next-replies` rendering**: Registers `addCodeBlockRenderer` (`hide-next-replies`) to hide `next-replies` blocks in `context === "agent"` while streaming, when closed with valid candidates, or while unclosed with valid streaming lines. Disabling the plugin unregisters the renderer.
@@ -34,9 +34,9 @@ A zero-runtime-dependency [Paseo](https://paseo.sh) plugin (`id: quick-reply`) t
 Install from npm:
 
 ```sh
-paseo plugin install npm:paseo-quick-reply
+paseo plugin install npm:paseo-suggested-replies
 # Or pin a specific version
-paseo plugin install npm:paseo-quick-reply@0.2.5
+paseo plugin install npm:paseo-suggested-replies@0.3.0
 ```
 
 Or install from GitHub or a local checkout:
@@ -49,7 +49,7 @@ paseo plugin install .
 `paseo plugin add` is an alias for `paseo plugin install`. After editing a local checkout, reload the plugin:
 
 ```sh
-paseo plugin reload quick-reply
+paseo plugin reload suggested-replies
 ```
 
 ### Local Development
@@ -134,13 +134,13 @@ Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## 中文说明
 
-零运行时依赖的 [Paseo](https://paseo.sh) 插件（插件 ID：`quick-reply`），在每轮交互式对话完成后于输入框上方展示最多 3 条后续回复建议，减少重复输入常见下一步指令。
+零运行时依赖的 [Paseo](https://paseo.sh) 插件（插件 ID：`suggested-replies`），在每轮交互式对话完成后于输入框上方展示最多 3 条后续回复建议，减少重复输入常见下一步指令。
 
 ![在 Paseo 输入框中选中一条回复建议](assets/screenshot-zh-CN.png)
 
 ### 核心特性
 
-- **零额外模型调用与网络请求**：在 `agent.open.before` 阶段通过 `appendSystemPrompt` 追加 `[paseo-quick-reply]` 简短指令，由当前模型直接按用户语言在回复末尾输出 `next-replies` 代码块。
+- **零额外模型调用与网络请求**：在 `agent.open.before` 阶段通过 `appendSystemPrompt` 追加 `[paseo-suggested-replies]` 简短指令，由当前模型直接按用户语言在回复末尾输出 `next-replies` 代码块。
 - **保留原草稿的点击与多选**：点击建议时，空输入框直接填入，已有手动草稿则另起一行追加在末尾；继续点击其他建议仅替换插件写入的部分。`Shift`-点击或长按（`320ms`）可多选或取消，选中项按顺序以 `\n` 拼接填入草稿，全部取消后按原样恢复草稿。
 - **受控 `Tab` 切换**：注册动作 `cycle-reply` 并默认绑定 `Tab`（作用域 `suggestions`），仅在无手动草稿且最多选中 1 条建议时激活；网页端焦点位于终端或其他表单控件时自动放行。
 - **流式与完成态隐藏渲染**：通过 `addCodeBlockRenderer`（`hide-next-replies`）在 `context === "agent"` 下隐藏流式输出阶段、含有效建议的闭合块以及符合流式特征的未闭合 `next-replies` 块；关闭插件后自动注销渲染器。
@@ -161,9 +161,9 @@ Release history: [CHANGELOG.md](CHANGELOG.md).
 从 npm 安装：
 
 ```sh
-paseo plugin install npm:paseo-quick-reply
+paseo plugin install npm:paseo-suggested-replies
 # 或指定版本
-paseo plugin install npm:paseo-quick-reply@0.2.5
+paseo plugin install npm:paseo-suggested-replies@0.3.0
 ```
 
 也可以从 GitHub 或当前本地克隆目录安装：
@@ -176,7 +176,7 @@ paseo plugin install .
 `paseo plugin add` 是 `paseo plugin install` 的别名。修改本地目录代码后，执行以下命令重载插件：
 
 ```sh
-paseo plugin reload quick-reply
+paseo plugin reload suggested-replies
 ```
 
 #### 本地开发

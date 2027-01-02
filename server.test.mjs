@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import contribute from "./index.server.ts";
 import {
   MAX_TURN_KEY_LEN,
-  quickReplySettings,
+  suggestedRepliesSettings,
   suggestionsDismissRpc,
   SuggestionsStateSchema,
   suggestionsWatchSub,
@@ -24,7 +24,7 @@ function createHarness({
   const hooks = new Map();
   const handlers = new Map();
   let settingsListener = null;
-  let currentPrefs = quickReplySettings.schema.parse({ enabled: initialEnabled });
+  let currentPrefs = suggestedRepliesSettings.schema.parse({ enabled: initialEnabled });
 
   const server = {
     registerSettings() {
@@ -1570,7 +1570,7 @@ test("cold-start open waits for settings.read(), ignores stale read after subscr
   const openPromise = harness.open("agent-cold");
   readDeferred.resolve({
     status: "ready",
-    values: quickReplySettings.schema.parse({ enabled: false }),
+    values: suggestedRepliesSettings.schema.parse({ enabled: false }),
   });
   const opened = await openPromise;
   assert.equal(opened, undefined);
@@ -1584,7 +1584,7 @@ test("cold-start open waits for settings.read(), ignores stale read after subscr
   harness2.setPreferences({ enabled: false });
   lateRead.resolve({
     status: "ready",
-    values: quickReplySettings.schema.parse({ enabled: true }),
+    values: suggestedRepliesSettings.schema.parse({ enabled: true }),
   });
   await setImmediate();
   const opened2 = await harness2.open("agent-late-read");
@@ -2335,7 +2335,7 @@ test("invalid settings subscribe update fails closed and early subscribe wakes c
   harness.emitSettingsState({
     status: "ready",
     revision: "3",
-    values: quickReplySettings.schema.parse({ enabled: true }),
+    values: suggestedRepliesSettings.schema.parse({ enabled: true }),
   });
   const recoveredOpen = await harness.open("agent-l1-open");
   assert.ok(recoveredOpen?.appendSystemPrompt?.length === 1);
@@ -2357,7 +2357,7 @@ test("invalid settings subscribe update fails closed and early subscribe wakes c
   harnessSlow.emitSettingsState({
     status: "ready",
     revision: "1",
-    values: quickReplySettings.schema.parse({ enabled: true }),
+    values: suggestedRepliesSettings.schema.parse({ enabled: true }),
   });
   const opened = await openPromise;
   assert.equal(openResolved, true);
@@ -2367,7 +2367,7 @@ test("invalid settings subscribe update fails closed and early subscribe wakes c
   slowRead.resolve({
     status: "ready",
     revision: "0",
-    values: quickReplySettings.schema.parse({ enabled: false }),
+    values: suggestedRepliesSettings.schema.parse({ enabled: false }),
   });
   await setImmediate();
   const stillEnabled = await harnessSlow.open("agent-l1-cold-2");

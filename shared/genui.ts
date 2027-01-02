@@ -37,7 +37,7 @@ interface GenUiTimelineEntryLike {
 }
 
 /**
- * Paseo runs `agent.open.before` sorted by plugin id, so `genui` runs before `quick-reply`.
+ * Paseo runs `agent.open.before` sorted by plugin id, so `genui` runs before `suggested-replies`.
  * Check `render_ui` or the prompt marker instead of `BB_THREAD_STORAGE` because `genui`
  * sets storage env vars even when auto-instructions are disabled or opted out.
  */

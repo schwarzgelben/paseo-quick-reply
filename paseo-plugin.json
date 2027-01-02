@@ -1,5 +1,5 @@
 {
-  "id": "quick-reply",
+  "id": "suggested-replies",
   "name": "Suggested Replies",
   "description": "Get up to three suggested replies based on your conversation. Add one to your draft or combine several, then edit before sending.",
   "icon": "assets/icon.png",

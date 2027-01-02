@@ -3,7 +3,7 @@ import { scanFences } from "./fences.ts";
 export const FENCE_LANG = "next-replies";
 export const MAX_SUGGESTIONS = 3;
 export const MAX_SUGGESTION_LEN = 120;
-export const PROMPT_TAG = "[paseo-quick-reply]";
+export const PROMPT_TAG = "[paseo-suggested-replies]";
 
 export const SYSTEM_INSTRUCTION = `${PROMPT_TAG}
 End final replies with a \`${FENCE_LANG}\` fenced block of 1-3 brief, actionable next user prompts (one plain line each, user's language, no markdown/secrets). Skip on simple acknowledgments or when no concrete next step exists.`;

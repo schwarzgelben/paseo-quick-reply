@@ -233,7 +233,7 @@ function createHookHost() {
   };
 }
 
-globalThis.__quickReplyClientTest = {
+globalThis.__suggestedRepliesClientTest = {
   hooks: {
     useState(initial) {
       const inst = currentInstance;
@@ -299,7 +299,7 @@ async function loadClientContribute() {
           shortCircuit: true,
           format: "module",
           source: `
-            export const { useState, useRef, useCallback, useEffect } = globalThis.__quickReplyClientTest.hooks;
+            export const { useState, useRef, useCallback, useEffect } = globalThis.__suggestedRepliesClientTest.hooks;
           `,
         };
       }
@@ -346,7 +346,7 @@ async function loadClientContribute() {
           shortCircuit: true,
           format: "module",
           source: `
-            const state = () => globalThis.__quickReplyClientTest.sdkState;
+            const state = () => globalThis.__suggestedRepliesClientTest.sdkState;
             export const defineTranslations = (spec) => ({
               spec,
               message: (key) => spec.resources.en[key] ?? key,
@@ -502,13 +502,13 @@ function createClientFixture(t) {
     },
   };
 
-  globalThis.__quickReplyClientTest.sdkState = sdkState;
+  globalThis.__suggestedRepliesClientTest.sdkState = sdkState;
   const host = createHookHost();
   const dispose = contribute(client);
   t.after(async () => {
     host.unmount();
     await dispose();
-    globalThis.__quickReplyClientTest.sdkState = null;
+    globalThis.__suggestedRepliesClientTest.sdkState = null;
   });
   assert.ok(footerComponent, "BoundFooter must be registered");
   return {
@@ -527,7 +527,7 @@ function createClientFixture(t) {
   };
 }
 
-test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and clears on subscription close", (t) => {
+test("SuggestedRepliesFooter preserves hand-typed drafts, isolates agent switches, and clears on subscription close", (t) => {
   const fixture = createClientFixture(t);
   const { renderFor } = fixture;
   assert.equal(fixture.codeBlockRegistrations.length, 1);
@@ -661,7 +661,7 @@ test("QuickReplyFooter preserves hand-typed drafts, isolates agent switches, and
   assert.equal(fixture.codeBlockRegistrations.length, 2);
 });
 
-test("QuickReplyFooter preserves Tab cycling and chip replacement across delayed A -> B -> A echoes", (t) => {
+test("SuggestedRepliesFooter preserves Tab cycling and chip replacement across delayed A -> B -> A echoes", (t) => {
   const fixture = createClientFixture(t);
   // Delayed-echo composer: setPrompt records queued writes without updating composer.prompt yet.
   const queuedEchoes = [];

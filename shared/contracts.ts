@@ -4,7 +4,7 @@ import { MAX_SUGGESTIONS, MAX_SUGGESTION_LEN } from "./extract.ts";
 
 export const MAX_TURN_KEY_LEN = 256;
 
-export const quickReplySettings = defineSettings({
+export const suggestedRepliesSettings = defineSettings({
   id: "preferences",
   scope: "host",
   version: 1,
@@ -16,7 +16,7 @@ export const quickReplySettings = defineSettings({
   }),
 });
 
-export type QuickReplyPreferences = z.infer<typeof quickReplySettings.schema>;
+export type SuggestedRepliesPreferences = z.infer<typeof suggestedRepliesSettings.schema>;
 
 export const SuggestionsStateSchema = z.object({
   agentId: z.string().min(1),

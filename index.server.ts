@@ -15,10 +15,10 @@ import {
 } from "./shared/genui.ts";
 import {
   MAX_TURN_KEY_LEN,
-  quickReplySettings,
+  suggestedRepliesSettings,
   suggestionsDismissRpc,
   suggestionsWatchSub,
-  type QuickReplyPreferences,
+  type SuggestedRepliesPreferences,
   type SuggestionsState,
 } from "./shared/contracts.ts";
 
@@ -27,7 +27,7 @@ const ATTACHED_LOOKBACK_PAGE_LIMIT = 40;
 const MAX_CURRENT_TURN_LOOKBACK_PAGES = 5;
 const MAX_ATTACHED_LOOKBACK_PAGES = 2;
 
-const DEFAULT_PREFS = quickReplySettings.schema.parse({});
+const DEFAULT_PREFS = suggestedRepliesSettings.schema.parse({});
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type PushFn = (event: SuggestionsState) => void | Promise<void>;
@@ -168,7 +168,7 @@ function suggestionsFromSlice(
 function resolveTurnSuggestions(
   entries: readonly TimelineEntry[],
   turnId: string | null,
-  { genUiAutoYield, genUiFollowUpsFallback }: QuickReplyPreferences,
+  { genUiAutoYield, genUiFollowUpsFallback }: SuggestedRepliesPreferences,
   hasOlder: boolean,
 ): StoredSuggestions | null {
   const { userIndex, latestUserIndex, end } = findOriginalTurn(entries);
@@ -193,7 +193,7 @@ function resolveTurnSuggestions(
 }
 
 export default function contribute(server: PluginServerContext) {
-  const settings = server.registerSettings(quickReplySettings);
+  const settings = server.registerSettings(suggestedRepliesSettings);
   let prefs = DEFAULT_PREFS;
   let receivedSubscribeUpdate = false;
   let disposed = false;
@@ -618,8 +618,8 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
-  const applyPreferences = (raw: Partial<QuickReplyPreferences>) => {
-    const next: QuickReplyPreferences = {
+  const applyPreferences = (raw: Partial<SuggestedRepliesPreferences>) => {
+    const next: SuggestedRepliesPreferences = {
       enabled: raw.enabled ?? DEFAULT_PREFS.enabled,
       showStatusDot: raw.showStatusDot ?? DEFAULT_PREFS.showStatusDot,
       genUiAutoYield: raw.genUiAutoYield ?? DEFAULT_PREFS.genUiAutoYield,
@@ -655,7 +655,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const applySettingsState = (
-    state: PluginSettingsState<typeof quickReplySettings.schema> | null,
+    state: PluginSettingsState<typeof suggestedRepliesSettings.schema> | null,
   ) => {
     resolvePrefsReady();
     // Fail closed if the host cannot load valid settings.

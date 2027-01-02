@@ -50,7 +50,7 @@ import {
   type ManagedDraftState,
 } from "./shared/selection.ts";
 import {
-  quickReplySettings,
+  suggestedRepliesSettings,
   suggestionsDismissRpc,
   suggestionsWatchSub,
   type SuggestionsState,
@@ -267,7 +267,7 @@ function StatusDot({
   );
 }
 
-function QuickReplyFooter({
+function SuggestedRepliesFooter({
   agentId,
   theme,
   layout,
@@ -678,8 +678,8 @@ function QuickReplyFooter({
   );
 }
 
-function useQuickReplySettings(onSyncEnabled: (enabled: boolean) => void) {
-  const settings = useSettings(quickReplySettings);
+function useSuggestedRepliesSettings(onSyncEnabled: (enabled: boolean) => void) {
+  const settings = useSettings(suggestedRepliesSettings);
 
   useEffect(() => {
     if (settings.status === "ready") {
@@ -690,12 +690,12 @@ function useQuickReplySettings(onSyncEnabled: (enabled: boolean) => void) {
   return settings;
 }
 
-function QuickReplySettings({
+function SuggestedRepliesSettings({
   theme,
   onSyncEnabled,
 }: PluginSurfaceProps & { onSyncEnabled: (enabled: boolean) => void }) {
   const { t } = useTranslation(messages);
-  const settings = useQuickReplySettings(onSyncEnabled);
+  const settings = useSuggestedRepliesSettings(onSyncEnabled);
 
   if (settings.status === "loading") return null;
   if (settings.status !== "ready") {
@@ -755,7 +755,7 @@ function NextRepliesCodeBlock({
 }: Pick<PluginCodeBlockRenderInput, "code" | "theme"> & {
   onSyncEnabled: (enabled: boolean) => void;
 }) {
-  const settings = useQuickReplySettings(onSyncEnabled);
+  const settings = useSuggestedRepliesSettings(onSyncEnabled);
 
   if (settings.status === "loading" || (settings.status === "ready" && settings.values.enabled)) {
     return null;
@@ -949,10 +949,10 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const BoundFooter = (props: PluginChatFooterItemProps) => (
-    <QuickReplyFooter key={props.agentId} {...props} onSyncEnabled={syncCodeBlockRenderer} />
+    <SuggestedRepliesFooter key={props.agentId} {...props} onSyncEnabled={syncCodeBlockRenderer} />
   );
   const BoundSettings = (props: PluginSurfaceProps) => (
-    <QuickReplySettings {...props} onSyncEnabled={syncCodeBlockRenderer} />
+    <SuggestedRepliesSettings {...props} onSyncEnabled={syncCodeBlockRenderer} />
   );
 
   syncCodeBlockRenderer(true);
@@ -970,7 +970,7 @@ export default function contribute(client: PluginClientContext) {
       when: { scope: SCOPE_SUGGESTIONS },
     }),
     client.addChatFooterItem({
-      id: "quick-reply-bar",
+      id: "suggested-replies-bar",
       Component: BoundFooter,
     }),
     client.addSettingsScreen({

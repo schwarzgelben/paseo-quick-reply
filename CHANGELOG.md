@@ -1,6 +1,16 @@
 # Changelog
 
-All notable changes to `paseo-quick-reply` are documented in this file.
+All notable changes to `paseo-suggested-replies` (formerly `paseo-quick-reply`) are documented in this file.
+
+## [0.3.0] - 2027-01-02
+
+### Breaking Changes
+- **Global rename**: renamed npm package from `paseo-quick-reply` to `paseo-suggested-replies`, Paseo plugin ID from `quick-reply` to `suggested-replies`, system prompt deduplication tag from `[paseo-quick-reply]` to `[paseo-suggested-replies]`, and internal footer/settings identifiers accordingly.
+- Existing users upgrading from `paseo-quick-reply` (`id: quick-reply`) should uninstall the old plugin (`paseo plugin remove quick-reply`) and install `npm:paseo-suggested-replies`, then re-apply any custom host preferences or shortcut bindings.
+
+### 中文摘要
+- **破坏性变更（全局更名）**：npm 包名由 `paseo-quick-reply` 更名为 `paseo-suggested-replies`，Paseo 插件 ID 由 `quick-reply` 更名为 `suggested-replies`，系统提示词标记由 `[paseo-quick-reply]` 更名为 `[paseo-suggested-replies]`，并同步更新内部组件/配置导出名与文档。
+- 原 `paseo-quick-reply` 用户需执行 `paseo plugin remove quick-reply` 后改装 `npm:paseo-suggested-replies`，并按需重新配置主机偏好与快捷键。
 
 ## [0.2.5] - 2027-01-02
 
