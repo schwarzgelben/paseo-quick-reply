@@ -1,6 +1,6 @@
 {
   "name": "paseo-suggested-replies",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Get up to three suggested replies based on your conversation. Add one to your draft or combine several, then edit before sending.",
   "keywords": [
     "paseo",

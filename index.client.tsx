@@ -84,24 +84,24 @@ const messages = defineTranslations({
       settingsUnavailable: "Suggested Replies settings are unavailable.",
     },
     "zh-CN": {
-      cycleReplyTitle: "切换回复建议",
+      cycleReplyTitle: "切换追问建议",
       dismissLabel: "关闭本轮建议",
       statusRunningLabel: "Agent 运行中",
-      statusAttachedLabel: "回复建议已启用",
-      settingsTitle: "回复建议",
-      settingsEnabledLabel: "启用回复建议",
+      statusAttachedLabel: "追问建议已启用",
+      settingsTitle: "追问建议",
+      settingsEnabledLabel: "启用追问建议",
       settingsEnabledHint:
-        "在输入框上方显示最多 3 条建议。新建或重新打开会话时，插件会请 Agent 生成回复建议。",
+        "在输入框上方显示最多 3 条建议。新建或重新打开会话时，插件会请 Agent 生成追问建议。",
       settingsStatusDotLabel: "显示状态指示器",
       settingsStatusDotHint:
         "绿点常亮表示插件已启用，闪动表示 Agent 正在运行。",
       settingsGenUiAutoYieldLabel: "需要输入或确认时隐藏建议",
       settingsGenUiAutoYieldHint:
         "当 Generative UI 卡片需要你填写内容或确认操作时，自动隐藏建议栏。",
-      settingsGenUiFollowUpsLabel: "使用卡片中的回复建议",
+      settingsGenUiFollowUpsLabel: "使用卡片中的追问建议",
       settingsGenUiFollowUpsHint:
-        "当 Agent 未提供回复建议时，使用 Generative UI 卡片中的建议。",
-      settingsUnavailable: "暂时无法加载回复建议设置。",
+        "当 Agent 未提供追问建议时，使用 Generative UI 卡片中的建议。",
+      settingsUnavailable: "暂时无法加载追问建议设置。",
     },
   },
 });

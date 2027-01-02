@@ -6,8 +6,8 @@
   "media": ["assets/screenshot.png"],
   "translations": {
     "zh-CN": {
-      "name": "回复建议",
-      "description": "根据对话内容推荐最多 3 条回复。点击即可加入草稿，也可以组合多条，编辑后再发送。",
+      "name": "追问建议",
+      "description": "根据对话内容推荐最多 3 条追问或回复建议。点击即可加入草稿，也可以组合多条，编辑后再发送。",
       "media": ["assets/screenshot-zh-CN.png"]
     }
   },

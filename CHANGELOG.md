@@ -2,6 +2,14 @@
 
 All notable changes to `paseo-suggested-replies` (formerly `paseo-quick-reply`) are documented in this file.
 
+## [0.3.1] - 2027-01-02
+
+### Changed
+- **Simplified Chinese display name**: updated the `zh-CN` listing title, settings title, and related UI labels to **追问建议** across `paseo-plugin.json`, `index.client.tsx`, `OVERVIEW.zh-CN.md`, and `README.md` to avoid naming collision with existing Chinese listings in the Paseo plugin registry.
+
+### 中文摘要
+- **简体中文展示名更新**：将 `paseo-plugin.json`、`index.client.tsx`、`OVERVIEW.zh-CN.md` 与 `README.md` 中的简体中文展示名及相关界面文案统一更新为「追问建议」，避免与 Paseo 官方插件库中已有同名中文条目冲突。
+
 ## [0.3.0] - 2027-01-02
 
 ### Breaking Changes

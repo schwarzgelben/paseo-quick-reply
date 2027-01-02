@@ -36,7 +36,7 @@ Install from npm:
 ```sh
 paseo plugin install npm:paseo-suggested-replies
 # Or pin a specific version
-paseo plugin install npm:paseo-suggested-replies@0.3.0
+paseo plugin install npm:paseo-suggested-replies@0.3.1
 ```
 
 Or install from GitHub or a local checkout:
@@ -163,7 +163,7 @@ Release history: [CHANGELOG.md](CHANGELOG.md).
 ```sh
 paseo plugin install npm:paseo-suggested-replies
 # 或指定版本
-paseo plugin install npm:paseo-suggested-replies@0.3.0
+paseo plugin install npm:paseo-suggested-replies@0.3.1
 ```
 
 也可以从 GitHub 或当前本地克隆目录安装：
@@ -197,14 +197,14 @@ npm run check
 
 #### 主机级配置
 
-插件在 Paseo 注册了设置页 `preferences`（中文标题「回复建议」，`scope: "host"`，`version: 1`，对应菜单路径「设置 → 插件 → 回复建议」`[待确认]`）。插件不读取任何环境变量。
+插件在 Paseo 注册了设置页 `preferences`（中文标题「追问建议」，`scope: "host"`，`version: 1`，对应菜单路径「设置 → 插件 → 追问建议」`[待确认]`）。插件不读取任何环境变量。
 
 | 配置键 | 界面名称 | 默认值 | 行为说明 |
 | --- | --- | --- | --- |
-| `enabled` | 启用回复建议 | `true` | 总开关。关闭后停止在新会话注入提示词、清空当前建议、禁用其余 3 项开关，并注销 `hide-next-replies` 渲染器。 |
+| `enabled` | 启用追问建议 | `true` | 总开关。关闭后停止在新会话注入提示词、清空当前建议、禁用其余 3 项开关，并注销 `hide-next-replies` 渲染器。 |
 | `showStatusDot` | 显示状态指示器 | `true` | 控制输入框上方绿点。仅在订阅活跃、`enabled` 与 `showStatusDot` 均为 `true` 且会话处于已挂载或运行中时显示。 |
 | `genUiAutoYield` | 需要输入或确认时隐藏建议 | `true` | 当本轮 `ui` 围栏块或 `genui-block` 卡片包含交互/提交组件或标记时，隐藏建议栏。 |
-| `genUiFollowUpsFallback` | 使用卡片中的回复建议 | `true` | 当 `next-replies` 未产出有效建议时，尝试从卡片的 `FollowUps(...)` 提取静态建议文本。 |
+| `genUiFollowUpsFallback` | 使用卡片中的追问建议 | `true` | 当 `next-replies` 未产出有效建议时，尝试从卡片的 `FollowUps(...)` 提取静态建议文本。 |
 
 若宿主无法加载有效配置（`status !== "ready"`），服务端采用 fail-closed 策略，默认按 `enabled: false` 处理。
 
@@ -215,7 +215,7 @@ npm run check
 | 点击 / 轻点建议 | 输入框为空时直接填入；已有手动文字时另起一行追加（若原草稿已以 `\n` 或 `\r` 结尾则不重复换行），并将光标聚焦到末尾。切换点击其他建议仅替换插件插入的部分；再次单击已选中的单条建议不会取消选择。 |
 | `Shift`-点击 / 长按（`320ms`） | 切换单条建议的选中状态以进行多选。选中 ≥ 2 条时，建议按钮上会显示顺序角标（`1`、`2`、`3`）；输入框草稿中写入的是按选择顺序以 `\n` 拼接的纯文本（不含编号前缀）。取消全部选择后，按字节原样恢复原草稿（保留 CRLF、行尾空格与空行）。 |
 | 选中后手动编辑 | 释放插件对当前选中片段的接管，避免覆盖手动修改（`400ms` 异步同步宽限期内的连续快速点击仍保留接管状态）。 |
-| `Tab`（`cycle-reply`） | 输入框为空时填入第 1 条；仅选中 1 条且总建议数 ≥ 2 时循环切换下一条。若存在手动草稿、选中多条，或仅 1 条建议且已填入，则不再拦截 `Tab`。网页端焦点位于 `[data-testid='terminal-surface']`、`.xterm`，或 `[data-testid='message-input-root']` 之外的 `input`/`textarea`/`select`/`contentEditable` 时自动放行。`ios` 与 `android` 端不显示 `Tab` 提示角标。可在快捷键设置中修改「切换回复建议」（菜单路径「设置 → 快捷键」`[待确认]`）。 |
+| `Tab`（`cycle-reply`） | 输入框为空时填入第 1 条；仅选中 1 条且总建议数 ≥ 2 时循环切换下一条。若存在手动草稿、选中多条，或仅 1 条建议且已填入，则不再拦截 `Tab`。网页端焦点位于 `[data-testid='terminal-surface']`、`.xterm`，或 `[data-testid='message-input-root']` 之外的 `input`/`textarea`/`select`/`contentEditable` 时自动放行。`ios` 与 `android` 端不显示 `Tab` 提示角标。可在快捷键设置中修改「切换追问建议」（菜单路径「设置 → 快捷键」`[待确认]`）。 |
 | 点击 `×` 按钮 | 立即隐藏建议栏，保留输入框内容，并调用 `suggestions.dismiss` 按 `turnKey` 记录关闭状态，防止后续修改配置或 `[genui]` 修复导致本轮建议重新出现。 |
 | 发送消息 | 触发 `agent.turn.before`，清空当前建议。 |
 
