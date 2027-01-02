@@ -111,6 +111,11 @@ test("composePrompt and toggling all selections off restore original draft byte-
       multi: `先别推送\r\n${ITEMS[0]}\n${ITEMS[2]}`,
     },
     {
+      original: "先别推送\r",
+      appended: `先别推送\r${ITEMS[0]}`,
+      multi: `先别推送\r${ITEMS[0]}\n${ITEMS[2]}`,
+    },
+    {
       original: "   ",
       appended: `   \n${ITEMS[0]}`,
       multi: `   \n${ITEMS[0]}\n${ITEMS[2]}`,
@@ -309,6 +314,7 @@ test("manual editing or grace divergence immediately drops plugin provenance", (
     items: ITEMS,
     withinGrace: true,
   });
+  assert.equal(resolveEffectiveDraft(settled.managed, first.nextPrompt, ITEMS).isManaged, true);
 
   const typedBelow = `先别推送\n${ITEMS[0]}\n另外检查日志`;
   const afterEdit = reconcileDraftOnPrompt({
@@ -323,6 +329,14 @@ test("manual editing or grace divergence immediately drops plugin provenance", (
     selected: [],
     isManaged: false,
   });
+  // Undoing a manual edit must not make the previous suffix replaceable again.
+  const afterUndo = applyDraftSelection({
+    currentManaged: afterEdit.managed,
+    currentPrompt: first.nextPrompt,
+    nextSelected: [ITEMS[1]],
+    items: ITEMS,
+  });
+  assert.equal(afterUndo.nextPrompt, `${first.nextPrompt}\n${ITEMS[1]}`);
 
   assert.equal(
     settleDraftAfterGrace({
@@ -345,7 +359,23 @@ test("manual editing or grace divergence immediately drops plugin provenance", (
   assert.equal(resolveEffectiveDraft(kept, "manual edit", ITEMS).isManaged, false);
 });
 
-test("repeated writes A -> B -> A within grace preserve provenance across ordered and coalesced echoes", () => {
+function assertSettledSelection(managed) {
+  assert.deepEqual(resolveEffectiveDraft(managed, ITEMS[0], ITEMS), {
+    baseDraft: "",
+    selected: [ITEMS[0]],
+    isManaged: true,
+  });
+  assert.equal(resolveEffectiveDraft(managed, "manual edit", ITEMS).isManaged, false);
+  const nextClick = applyDraftSelection({
+    currentManaged: managed,
+    currentPrompt: ITEMS[0],
+    nextSelected: [ITEMS[1]],
+    items: ITEMS,
+  });
+  assert.equal(nextClick.nextPrompt, ITEMS[1]);
+}
+
+test("repeated writes A -> B -> A handle ordered, coalesced, and expired echoes", () => {
   const w1 = applyDraftSelection({
     currentManaged: null,
     currentPrompt: "",
@@ -365,6 +395,15 @@ test("repeated writes A -> B -> A within grace preserve provenance across ordere
     items: ITEMS,
   });
 
+  const expired = reconcileDraftOnPrompt({
+    managed: w3.managed,
+    prompt: ITEMS[1],
+    items: ITEMS,
+    withinGrace: false,
+  });
+  assert.equal(expired.keepWaiting, false);
+  assert.equal(resolveEffectiveDraft(expired.managed, ITEMS[1], ITEMS).isManaged, false);
+
   // 1. Ordered echoes A, B, A: first A must not settle early before B and final A arrive.
   const e1 = reconcileDraftOnPrompt({
     managed: w3.managed,
@@ -382,6 +421,7 @@ test("repeated writes A -> B -> A within grace preserve provenance across ordere
     withinGrace: true,
   });
   assert.equal(e2.keepWaiting, true);
+  assert.deepEqual(resolveEffectiveDraft(e2.managed, ITEMS[1], ITEMS).selected, [ITEMS[0]]);
 
   const e3 = reconcileDraftOnPrompt({
     managed: e2.managed,
@@ -390,20 +430,7 @@ test("repeated writes A -> B -> A within grace preserve provenance across ordere
     withinGrace: true,
   });
   assert.equal(e3.keepWaiting, false);
-  assert.deepEqual(resolveEffectiveDraft(e3.managed, ITEMS[0], ITEMS), {
-    baseDraft: "",
-    selected: [ITEMS[0]],
-    isManaged: true,
-  });
-  assert.equal(resolveEffectiveDraft(e3.managed, "manual edit", ITEMS).isManaged, false);
-
-  const nextClick = applyDraftSelection({
-    currentManaged: e3.managed,
-    currentPrompt: ITEMS[0],
-    nextSelected: [ITEMS[1]],
-    items: ITEMS,
-  });
-  assert.equal(nextClick.nextPrompt, ITEMS[1]);
+  assertSettledSelection(e3.managed);
 
   // 2. Host-coalesced echo skipping intermediate A: B then final A.
   const c1 = reconcileDraftOnPrompt({
@@ -420,48 +447,19 @@ test("repeated writes A -> B -> A within grace preserve provenance across ordere
     withinGrace: true,
   });
   assert.equal(c2.keepWaiting, false);
-  assert.equal(
-    applyDraftSelection({
-      currentManaged: c2.managed,
-      currentPrompt: ITEMS[0],
-      nextSelected: [ITEMS[1]],
-      items: ITEMS,
-    }).nextPrompt,
-    ITEMS[1],
-  );
+  assertSettledSelection(c2.managed);
 
-  // 3. Host-coalesced single A echo followed by grace timer expiry.
-  const single = reconcileDraftOnPrompt({
-    managed: w3.managed,
-    prompt: ITEMS[0],
-    items: ITEMS,
-    withinGrace: true,
-  });
-  assert.equal(single.keepWaiting, true);
+  // 3. Only the first A arrives before the grace timer expires.
   const afterGrace = settleDraftAfterGrace({
-    managed: single.managed,
+    managed: e1.managed,
     currentPrompt: ITEMS[0],
     items: ITEMS,
   });
-  assert.equal(
-    applyDraftSelection({
-      currentManaged: afterGrace,
-      currentPrompt: ITEMS[0],
-      nextSelected: [ITEMS[1]],
-      items: ITEMS,
-    }).nextPrompt,
-    ITEMS[1],
-  );
+  assertSettledSelection(afterGrace);
 
   // 4. Multi-select -> toggle off -> re-select rapid sequence.
-  const m1 = applyDraftSelection({
-    currentManaged: null,
-    currentPrompt: "",
-    nextSelected: [ITEMS[0]],
-    items: ITEMS,
-  });
   const m2 = applyDraftSelection({
-    currentManaged: m1.managed,
+    currentManaged: w1.managed,
     currentPrompt: "",
     nextSelected: [ITEMS[0], ITEMS[1]],
     items: ITEMS,
@@ -490,10 +488,5 @@ test("repeated writes A -> B -> A within grace preserve provenance across ordere
     cur = lastResult.managed;
   }
   assert.equal(lastResult.keepWaiting, false);
-  assert.deepEqual(resolveEffectiveDraft(cur, ITEMS[0], ITEMS), {
-    baseDraft: "",
-    selected: [ITEMS[0]],
-    isManaged: true,
-  });
-  assert.equal(resolveEffectiveDraft(cur, "manual edit", ITEMS).isManaged, false);
+  assertSettledSelection(cur);
 });

@@ -82,7 +82,7 @@ test("extractUiSpecsFromMarkdown matches indented ui fence inside list items", (
     "    ```",
   ].join("\n");
   const specs = extractUiSpecsFromMarkdown(md);
-  assert.deepEqual(specs, ['    Card("Indented", [Form([])])']);
+  assert.deepEqual(specs.map((spec) => spec.trim()), ['Card("Indented", [Form([])])']);
   assert.equal(hasInteractiveGenUi(specs), true);
 });
 

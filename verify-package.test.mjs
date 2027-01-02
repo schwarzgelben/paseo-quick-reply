@@ -34,36 +34,32 @@ test("collectModuleSpecifiers unwraps parenthesized, comma, asserted, concatenat
     "node:http",
     "node:net",
   ]);
-  assert.equal(unresolvedDynamic.length, 2);
+  assert.deepEqual(unresolvedDynamic, ["import(dynamicSpecifier)", "(0, require)(dynamicRequire)"]);
+});
 
-  assert.throws(
-    () => assertClientImportsSafe("a.ts", 'import(("node:fs"));'),
-    /built-in.*node:fs/i,
-  );
-  assert.throws(
-    () => assertClientImportsSafe("b.ts", 'require("node:" + "path");'),
-    /built-in.*node:path/i,
-  );
-  assert.throws(
-    () => assertClientImportsSafe("b2.cts", '(0, require)("node:fs");'),
-    /built-in.*node:fs/i,
-  );
-  assert.throws(
-    () => assertClientImportsSafe("c.ts", "import(dynamicMod);"),
-    /non-static/i,
-  );
-  assert.throws(
-    () => assertClientImportsSafe("c2.cts", "(0, require)(dynamicMod);"),
-    /non-static/i,
-  );
+test("client verification rejects built-ins and unresolved module loads but accepts static packages", () => {
+  for (const [file, source, diagnostic] of [
+    ["a.ts", 'import(("node:fs"));', /built-in.*node:fs\b/i],
+    ["b.ts", 'require("node:" + "path");', /built-in.*node:path\b/i],
+    ["b2.cts", '(0, require)("node:fs");', /built-in.*node:fs\b/i],
+    ["bare.ts", 'import { readFile } from "fs";', /built-in.*\bfs\b/i],
+    ["c.ts", "import(dynamicMod);", /non-static.*dynamicMod/i],
+    ["c2.cts", "(0, require)(dynamicMod);", /non-static.*dynamicMod/i],
+  ]) {
+    assert.throws(() => assertClientImportsSafe(file, source), {
+      code: "ERR_ASSERTION",
+      message: diagnostic,
+    });
+  }
   assert.doesNotThrow(() =>
-    assertClientImportsSafe("clean.ts", 'import { z } from "zod"; export const x = 1;'),
+    assertClientImportsSafe("clean.ts", 'import { z } from "zod"; import("zod"); require("zod");'),
   );
 });
 
 test("source enumeration covers .ts/.mts/.cts and excludes non-source and test/spec paths", () => {
   // Windows path separators and top-level test directories used by tarball verification.
-  assert.equal(isTestFile("shared\\foo.test.ts"), true);
+  assert.equal(isTestFile("shared\\__tests__\\helper.ts"), true);
+  assert.equal(isTestFile("shared/foo.test.mjs"), true);
   assert.equal(isTestFile("tests/helper.ts"), true);
   assert.equal(isTestFile("shared/selection.ts"), false);
 
@@ -71,23 +67,26 @@ test("source enumeration covers .ts/.mts/.cts and excludes non-source and test/s
   try {
     mkdirSync(path.join(tmpDir, "shared", "__tests__"), { recursive: true });
     mkdirSync(path.join(tmpDir, "shared", "test"), { recursive: true });
-    writeFileSync(path.join(tmpDir, "shared", "runtime.ts"), "export const t = 0;\n");
-    writeFileSync(path.join(tmpDir, "shared", "runtime.mts"), "export const a = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "runtime.cts"), "export const b = 2;\n");
-    writeFileSync(path.join(tmpDir, "shared", "readme.md"), "# docs\n");
-    writeFileSync(path.join(tmpDir, "shared", "leak.test.ts"), "export const x = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "leak.spec.js"), "export const s = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "leak.spec.mts"), "export const sm = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "test.mjs"), "export const m = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "test-parser.js"), "export const p = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "spec_helper.ts"), "export const h = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "test", "foo.ts"), "export const f = 1;\n");
-    writeFileSync(path.join(tmpDir, "shared", "__tests__", "unit.ts"), "export const u = 1;\n");
+    const runtime = ["runtime.cts", "runtime.js", "runtime.mjs", "runtime.mts", "runtime.ts"];
+    const excluded = [
+      "readme.md",
+      "leak.test.ts",
+      "leak.spec.js",
+      "leak.spec.mts",
+      "test.mjs",
+      "test-parser.js",
+      "spec_helper.ts",
+      "test/foo.ts",
+      "__tests__/unit.ts",
+    ];
+    for (const file of [...runtime, ...excluded]) {
+      writeFileSync(path.join(tmpDir, "shared", file), "");
+    }
 
     const found = walkSourceFiles(path.join(tmpDir, "shared"), "shared")
       .map((p) => p.replaceAll("\\", "/"))
       .sort();
-    assert.deepEqual(found, ["shared/runtime.cts", "shared/runtime.mts", "shared/runtime.ts"]);
+    assert.deepEqual(found, runtime.map((file) => `shared/${file}`));
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

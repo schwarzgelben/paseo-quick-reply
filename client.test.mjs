@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import ts from "typescript";
+import { FENCE_LANG } from "./shared/extract.ts";
 import {
   shouldDeclineTabForElement,
   shouldHideNextRepliesBlock,
@@ -13,7 +14,7 @@ import {
 test("shouldHideNextRepliesBlock hides streaming and valid closed agent blocks only", () => {
   assert.equal(
     shouldHideNextRepliesBlock({
-      context: "file",
+      context: "workspace",
       phase: "streaming",
       closed: false,
       code: "Run tests",
@@ -103,7 +104,8 @@ test("shouldDeclineTabForElement declines terminal and unrelated inputs while al
 
   assert.equal(shouldDeclineTabForElement(null), false);
   assert.equal(shouldDeclineTabForElement(makeEl("DIV", ["[data-testid='terminal-surface']"])), true);
-  assert.equal(shouldDeclineTabForElement(makeEl("TEXTAREA", [".xterm"])), true);
+  assert.equal(shouldDeclineTabForElement(makeEl("DIV", [".xterm"])), true);
+  assert.equal(shouldDeclineTabForElement(makeEl("TEXTAREA")), true);
   assert.equal(
     shouldDeclineTabForElement(makeEl("TEXTAREA", ["[data-testid='message-input-root']"])),
     false,
@@ -438,7 +440,8 @@ function collectSuggestionButtons(tree) {
   return findNodes(
     tree,
     (node) =>
-      node.type === "Pressable" && typeof node.props.accessibilityState?.selected === "boolean",
+      node.props?.accessibilityRole === "button" &&
+      typeof node.props.accessibilityState?.selected === "boolean",
   );
 }
 
@@ -446,9 +449,8 @@ function findDismissButton(tree) {
   return findNodes(
     tree,
     (node) =>
-      node.type === "Pressable" &&
-      node.props.accessibilityRole === "button" &&
-      node.props.accessibilityState === undefined &&
+      node.props?.accessibilityRole === "button" &&
+      node.props.accessibilityState?.selected === undefined &&
       typeof node.props.onPress === "function",
   )[0];
 }
@@ -558,7 +560,7 @@ function createClientFixture(t) {
       });
     },
     emit(event) {
-      subListeners.get(event.agentId)?.(event);
+      subListeners.get(event.agentId)(event);
     },
   };
 }
@@ -628,6 +630,7 @@ test("SuggestedRepliesFooter supports Tab cycling on empty drafts, drops provena
   fixture.renderFor("agent-tab");
 
   assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
+  assert.equal(fixture.sdkState.actionHandlers.get("cycle-reply").enabled, true);
   fixture.sdkState.actionHandlers.get("cycle-reply").handler();
   assert.equal(composer.prompt, "Run tests");
   fixture.renderFor("agent-tab");
@@ -639,6 +642,7 @@ test("SuggestedRepliesFooter supports Tab cycling on empty drafts, drops provena
   assert.deepEqual(fixture.sdkState.actionHandlers.get("cycle-reply").handler(), {
     handled: false,
   });
+  assert.equal(composer.prompt, "Show diff");
 
   // A single-item turn inserts once on Tab, then releases Tab back to normal navigation.
   composer.prompt = "";
@@ -675,31 +679,41 @@ test("SuggestedRepliesFooter isolates state across agent switches and clears on 
   assert.equal(collectSuggestionButtons(tree).length, 0);
   assert.equal(composerB.prompt, "Draft on B");
 
+  composerB.prompt = "";
   fixture.emit(makeTurnEvent("agent-b", { turnKey: "turn-b1", items: ["Option B"] }));
   tree = fixture.renderFor("agent-b");
   assert.equal(collectSuggestionButtons(tree).length, 1);
+  assert.equal(fixture.sdkState.scopes.get("suggestions"), true);
 
   fixture.sdkState.subscriptionStatus = { status: "closed" };
   tree = fixture.renderFor("agent-b");
   assert.equal(collectSuggestionButtons(tree).length, 0);
   assert.equal(fixture.sdkState.scopes.get("suggestions"), false);
+
+  fixture.sdkState.subscriptionStatus = { status: "live" };
+  tree = fixture.renderFor("agent-b");
+  assert.equal(collectSuggestionButtons(tree).length, 0);
+  assert.equal(findAccessibleStatusIndicators(tree).length, 0);
 });
 
 test("SuggestedRepliesFooter dismisses active turn suggestions and sends dismiss RPC", (t) => {
   const fixture = createClientFixture(t);
-  fixture.sdkState.composers.set("agent-dismiss", fixture.makeComposer(""));
+  const composer = fixture.makeComposer("Keep this draft");
+  fixture.sdkState.composers.set("agent-dismiss", composer);
   fixture.sdkState.agents.set("agent-dismiss", { status: "idle" });
 
   fixture.renderFor("agent-dismiss");
   fixture.emit(makeTurnEvent("agent-dismiss", { turnKey: "turn-dismiss" }));
   let tree = fixture.renderFor("agent-dismiss");
 
+  assert.equal(collectSuggestionButtons(tree).length, 2);
   const dismissButton = findDismissButton(tree);
   assert.ok(dismissButton, "dismiss button should be rendered alongside chips");
   dismissButton.props.onPress();
 
   tree = fixture.renderFor("agent-dismiss");
   assert.equal(collectSuggestionButtons(tree).length, 0);
+  assert.equal(composer.prompt, "Keep this draft");
   assert.deepEqual(fixture.sdkState.rpcCalls, [
     {
       name: "suggestions.dismiss",
@@ -712,6 +726,11 @@ test("client contribution toggles the next-replies code block renderer with enab
   const fixture = createClientFixture(t);
   fixture.sdkState.agents.set("agent-toggle", { status: "idle" });
   assert.equal(fixture.codeBlockRegistrations.length, 1);
+  const { def } = fixture.codeBlockRegistrations[0];
+  assert.deepEqual(def.languages, [FENCE_LANG]);
+  const block = { language: FENCE_LANG, phase: "complete", closed: true, code: "Run tests" };
+  assert.ok(def.render({ ...block, context: "agent" }));
+  assert.equal(def.render({ ...block, context: "workspace" }), null);
 
   fixture.renderFor("agent-toggle");
   fixture.emit(makeTurnEvent("agent-toggle", { items: [], attached: false, enabled: false }));

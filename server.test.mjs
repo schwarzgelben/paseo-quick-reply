@@ -25,7 +25,12 @@ function createHarness(t, { initialEnabled = true, readSettings = null } = {}) {
   const hooks = new Map();
   const handlers = new Map();
   let settingsListener = null;
-  let currentPrefs = suggestedRepliesSettings.schema.parse({ enabled: initialEnabled });
+  let currentPrefs = suggestedRepliesSettings.schema.parse({
+    enabled: initialEnabled,
+    showStatusDot: true,
+    genUiAutoYield: true,
+    genUiFollowUpsFallback: true,
+  });
 
   const server = {
     registerSettings() {
@@ -56,7 +61,6 @@ function createHarness(t, { initialEnabled = true, readSettings = null } = {}) {
   t.after(cleanup);
 
   return {
-    hooks,
     watch: handlers.get(suggestionsWatchSub.name),
     dismiss: handlers.get(suggestionsDismissRpc.name),
     open(agentId, overrides) {
@@ -72,10 +76,10 @@ function createHarness(t, { initialEnabled = true, readSettings = null } = {}) {
         },
       });
     },
-    beginTurn(agentId, turnId, agentOverrides) {
+    beginTurn(agentId, turnId = null, agentOverrides) {
       return hooks.get("agent.turn.before")({
         agent: { id: agentId, background: false, parentAgentId: null, ...agentOverrides },
-        ...(turnId !== undefined ? { turnId } : {}),
+        turnId,
       });
     },
     completeTurn(
@@ -111,12 +115,17 @@ function createHarness(t, { initialEnabled = true, readSettings = null } = {}) {
     emitSettingsState(state) {
       settingsListener?.(state);
     },
-    cleanup,
   };
 }
 
 function createPaseo({ refresh, refetch }) {
   return { agents: { ref: () => ({ refresh, timeline: { refetch } }) } };
+}
+
+function assertSanitized(event) {
+  assert.deepEqual(event.items, []);
+  assert.equal(event.turnKey, "");
+  assert.equal(event.attached, false);
 }
 
 function agentSnapshot(id, overrides = {}) {
@@ -290,16 +299,18 @@ test("pre-close in-flight refetch cannot overwrite a reopened session with the s
   assert.deepEqual(events.at(-1).items, ["Fresh suggestion"]);
 });
 
-test("stale dismiss from previous turn does not cancel a newer turn refetch", async (t) => {
+test("dismissing a previous offer during a new turn does not cancel its refetch", async (t) => {
   const harness = createHarness(t);
   const agentId = "agent-dismiss-race";
   const events = [];
   const refetchStarted = Promise.withResolvers();
   const deferredFetch = Promise.withResolvers();
+  let firstTurn = true;
 
   const paseo = createPaseo({
     refresh: async () => agentSnapshot(agentId, { status: "running" }),
     refetch() {
+      if (firstTurn) return Promise.resolve({ entries: replyTurn("turn-1", ["Previous option"]) });
       refetchStarted.resolve();
       return deferredFetch.promise;
     },
@@ -309,10 +320,18 @@ test("stale dismiss from previous turn does not cancel a newer turn refetch", as
   const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
   t.after(unsub);
 
+  await harness.completeTurn(agentId, "turn-1", paseo);
+  const previous = events.at(-1);
+  assert.deepEqual(previous.items, ["Previous option"]);
+  firstTurn = false;
+  await harness.beginTurn(agentId, "turn-2");
+  assert.deepEqual(events.at(-1).items, []);
+
   const turn2 = harness.completeTurn(agentId, "turn-2", paseo);
   await refetchStarted.promise;
 
-  assert.equal(await harness.dismiss({ agentId, turnKey: "turn-1" }, { paseo }), false);
+  assert.equal(await harness.dismiss({ agentId, turnKey: "unknown" }, { paseo }), false);
+  assert.equal(await harness.dismiss({ agentId, turnKey: previous.turnKey }, { paseo }), true);
 
   deferredFetch.resolve({ entries: replyTurn("turn-2", ["Turn 2 option"], { seqStart: 24 }) });
   await turn2;
@@ -458,8 +477,6 @@ test("invalidated in-flight refresh does not block subsequent watch recovery aft
         await harness.completeTurn(agentId, "t-cancel", paseo, {
           outcome: { kind: "canceled", reason: "user" },
         });
-        firstFetch.resolve({ entries: [] });
-        await Promise.resolve();
       } else {
         harness.setPreferences({ enabled: false });
         harness.setPreferences({ enabled: true });
@@ -470,8 +487,10 @@ test("invalidated in-flight refresh does not block subsequent watch recovery aft
       st.after(unsub2);
       await secondDone.promise;
       await setImmediate();
+      assert.deepEqual(events.at(-1).items, ["Recovered option"]);
 
-      firstFetch.resolve({ entries: [] });
+      firstFetch.resolve({ entries: replyTurn("old", ["Stale option"]) });
+      await setImmediate();
       assert.equal(refetchCalls, 2);
       assert.deepEqual(events.at(-1).items, ["Recovered option"]);
     });
@@ -568,8 +587,7 @@ test("runtime cleanup retries interrupted history reads and rechecks each viewer
 
   viewers[0].allowed = false;
   await harness.close(agentId, agent);
-  assert.deepEqual(viewers[0].events.at(-1).items, []);
-  assert.equal(viewers[0].events.at(-1).attached, false);
+  assertSanitized(viewers[0].events.at(-1));
   assert.deepEqual(viewers[1].events.at(-1).items, ["Continue"]);
   assert.equal(viewers[1].events.at(-1).attached, true);
   assert.equal(reads, 2);
@@ -629,18 +647,23 @@ test("idle runtime cleanup retains suggestions and invalidates pre-close broadca
 test("dismissed suggestions stay dismissed across resubscribe even without messageId", async (t) => {
   const harness = createHarness(t);
   const agentId = "agent-dismiss-persist";
-  const timelineEntries = replyTurn("turn-abc", ["Run check"], { seqStart: 41 });
+  const timelineEntries = [
+    { turnId: "turn-abc", seqEnd: 42, item: { type: "assistant_message", text: "```next-replies\nRun check\n```" } },
+  ];
 
+  let reads = 0;
   const paseo = createPaseo({
     refresh: async () => agentSnapshot(agentId),
-    refetch: async () => ({ entries: timelineEntries }),
+    async refetch() {
+      reads++;
+      return { entries: timelineEntries };
+    },
   });
 
   await harness.open(agentId);
+  await harness.completeTurn(agentId, "turn-abc", paseo);
   const firstEvents = [];
   const unsub1 = await harness.watch({ agentId }, { paseo, push: (ev) => firstEvents.push(ev) });
-
-  await harness.completeTurn(agentId, "turn-abc", paseo);
 
   const loaded = firstEvents.at(-1);
   assert.deepEqual(loaded.items, ["Run check"]);
@@ -654,8 +677,9 @@ test("dismissed suggestions stay dismissed across resubscribe even without messa
   t.after(unsub2);
   await setImmediate();
 
-  assert.ok(secondEvents.length > 0);
-  assert.deepEqual(secondEvents.at(-1).items, []);
+  assert.equal(reads, 2);
+  assert.equal(secondEvents.at(-1).attached, true);
+  assert.ok(secondEvents.every((ev) => ev.items.length === 0 && ev.turnKey === ""));
 });
 
 test("closed sessions recover the latest replies and indicator, respect dismissal and archive", async (t) => {
@@ -732,13 +756,15 @@ test("dismissal survives a preference refresh while access is being verified", a
   const pending = dismiss("t1");
   await check.started;
   const reload = Promise.withResolvers();
+  const reloadStarted = Promise.withResolvers();
   const refetch = ref.timeline.refetch;
   ref.timeline.refetch = async () => {
+    reloadStarted.resolve();
     await reload.promise;
     return refetch();
   };
   harness.setPreferences({ genUiAutoYield: false });
-  await setImmediate();
+  await reloadStarted.promise;
   check.resume();
   const accepted = await pending;
   reload.resolve();
@@ -805,16 +831,17 @@ test("closed history can restore the indicator without reusing an earlier turn's
   assert.equal(events.at(-1).attached, true);
 });
 
-test("turnKey is bounded to MAX_TURN_KEY_LEN and dismiss rejects empty turnKey", async (t) => {
+test("bounded turn keys distinguish long message IDs sharing a prefix and reject empty dismissals", async (t) => {
   const harness = createHarness(t);
   const agentId = "agent-turnkey-contract";
   const events = [];
-  const hugeId = `msg-${"x".repeat(MAX_TURN_KEY_LEN + 64)}`;
+  const prefix = "x".repeat(MAX_TURN_KEY_LEN);
+  let messageId = `${prefix}A`;
 
   const paseo = createPaseo({
     refresh: async () => agentSnapshot(agentId),
     refetch: async () => ({
-      entries: replyTurn("t1", ["Next step"], { user: "Go", messageId: hugeId }),
+      entries: replyTurn("t1", ["Next step"], { user: "Go", messageId }),
     }),
   });
 
@@ -839,6 +866,11 @@ test("turnKey is bounded to MAX_TURN_KEY_LEN and dismiss rejects empty turnKey",
 
   assert.equal(await harness.dismiss({ agentId, turnKey: latest.turnKey }, { paseo }), true);
   assert.deepEqual(events.at(-1).items, []);
+
+  messageId = `${prefix}B`;
+  await harness.completeTurn(agentId, "t1", paseo);
+  assert.deepEqual(events.at(-1).items, ["Next step"]);
+  assert.notEqual(events.at(-1).turnKey, latest.turnKey);
 });
 
 // =============================================================================
@@ -906,6 +938,11 @@ test("a close during initial access verification recovers only from a fresh clos
   assert.equal(events.at(-1).attached, true);
 });
 
+test("watch and dismiss require workspace read permission", () => {
+  assert.deepEqual(suggestionsWatchSub.permissions, ["workspace.read"]);
+  assert.deepEqual(suggestionsDismissRpc.permissions, ["workspace.read"]);
+});
+
 test("skips paseo-bots delegated sessions across open, turn.after, and watch", async (t) => {
   const harness = createHarness(t);
   const agentId = "bot-delegated-1";
@@ -948,13 +985,15 @@ test("watch and dismiss verify caller visibility before returning or mutating ca
   });
 
   let unauthorizedRefreshCalls = 0;
+  let unauthorizedReads = 0;
   const unauthorizedPaseo = createPaseo({
     refresh: async () => {
       unauthorizedRefreshCalls += 1;
       throw new Error("forbidden");
     },
     refetch: async () => {
-      throw new Error("should not reach timeline");
+      unauthorizedReads++;
+      return { entries: [] };
     },
   });
 
@@ -975,6 +1014,8 @@ test("watch and dismiss verify caller visibility before returning or mutating ca
     await harness.dismiss({ agentId, turnKey: "msg-secret" }, { paseo: unauthorizedPaseo }),
     false,
   );
+  assert.equal(unauthorizedRefreshCalls, 2);
+  assert.equal(unauthorizedReads, 0);
 
   const unsub = await harness.watch(
     { agentId },
@@ -996,6 +1037,7 @@ test("failed initial push cleans up subscriber and multi-client unsubscribe fall
       refetch: async () => ({ entries: [] }),
     });
 
+  const transportError = new Error("transport closed");
   let failedPushCalls = 0;
   await assert.rejects(
     () =>
@@ -1005,11 +1047,11 @@ test("failed initial push cleans up subscriber and multi-client unsubscribe fall
           paseo: makePaseo(),
           push() {
             failedPushCalls += 1;
-            throw new Error("transport closed");
+            throw transportError;
           },
         },
       ),
-    /transport closed/,
+    (error) => error === transportError,
   );
   assert.equal(failedPushCalls, 1);
 
@@ -1044,6 +1086,7 @@ test("established subscription stops receiving suggestions once caller loses acc
   const eventsB = [];
   let allowA = true;
   const delayedVerifyB = Promise.withResolvers();
+  const verifyStartedB = Promise.withResolvers();
   let delayNextB = false;
 
   const makePaseo = (isAllowed, onVerify) =>
@@ -1064,6 +1107,7 @@ test("established subscription stops receiving suggestions once caller loses acc
     async () => {
       if (delayNextB) {
         delayNextB = false;
+        verifyStartedB.resolve();
         await delayedVerifyB.promise;
       }
     },
@@ -1101,7 +1145,7 @@ test("established subscription stops receiving suggestions once caller loses acc
       }),
     }),
   );
-  await setImmediate();
+  await verifyStartedB.promise;
   await harness.beginTurn(agentId);
   delayedVerifyB.resolve();
   await turnAfterPromise;
@@ -1129,8 +1173,7 @@ test("newly excluded agent receives empty payload on first watch and clears stal
   await setImmediate();
 
   assert.equal(events.length, 1);
-  assert.deepEqual(events[0].items, []);
-  assert.equal(events[0].attached, false);
+  assertSanitized(events[0]);
   // Stale cache must also be cleared so even a dismiss against the old turnKey fails.
   isBackground = false;
   assert.equal(await harness.dismiss({ agentId, turnKey: "msg-cached" }, { paseo }), false);
@@ -1207,8 +1250,7 @@ test("stale first watch verification after close/reopen re-checks access and ine
     bgRefresh.resolve(agentSnapshot(agentId, { background: true }));
     const unsubBg = await bgWatch;
     st.after(unsubBg);
-    assert.deepEqual(bgEvents[0].items, []);
-    assert.equal(bgEvents[0].attached, false);
+    assertSanitized(bgEvents[0]);
   });
 });
 
@@ -1309,14 +1351,14 @@ test("stale broadcast verification failure cannot prune a re-validated subscribe
   mode = "ok";
   harness.setPreferences({ showStatusDot: true });
   await setImmediate();
+  assert.equal(events.length, countBeforeTransient + 1);
   assert.equal(events.at(-1).showStatusDot, true);
   assert.deepEqual(events.at(-1).items, ["Private"]);
 
   mode = "denied";
   harness.setPreferences({ showStatusDot: false });
   await setImmediate();
-  assert.deepEqual(events.at(-1).items, []);
-  assert.equal(events.at(-1).attached, false);
+  assertSanitized(events.at(-1));
 
   const countAfterRevoke = events.length;
   mode = "ok";
@@ -1325,7 +1367,7 @@ test("stale broadcast verification failure cannot prune a re-validated subscribe
   assert.equal(events.length, countAfterRevoke);
 });
 
-test("broadcast re-checks isEligibleAgent on fresh snapshot when agent becomes background", async (t) => {
+test("broadcast clears suggestions when the agent becomes background", async (t) => {
   const harness = createHarness(t);
   const agentId = "agent-bg-transition";
   const events = [];
@@ -1346,8 +1388,7 @@ test("broadcast re-checks isEligibleAgent on fresh snapshot when agent becomes b
   isBackground = true;
   harness.setPreferences({ showStatusDot: false });
   await setImmediate();
-  assert.deepEqual(events.at(-1).items, []);
-  assert.equal(events.at(-1).attached, false);
+  assertSanitized(events.at(-1));
   assert.equal(events.at(-1).showStatusDot, false);
 });
 
@@ -1399,51 +1440,48 @@ test("revoking access while sensitive initial push is in flight queues a sanitiz
 
   assert.equal(events.length, 2);
   assert.deepEqual(events[0].items, ["Private"]);
-  assert.deepEqual(events[1].items, []);
-  assert.equal(events[1].attached, false);
+  assertSanitized(events[1]);
 });
 
 test("stale denial from preference recovery cannot prune a subscriber re-validated by a newer broadcast", async (t) => {
   const harness = createHarness(t);
   const agentId = "agent-stale-pref-denial";
   const events = [];
-  const prefVerifyStarted = Promise.withResolvers();
-  const prefVerify = Promise.withResolvers();
-  let interceptPrefVerify = false;
-
+  const recoveryStarted = Promise.withResolvers();
+  const recovery = Promise.withResolvers();
+  let pauseRecovery = false;
   const paseo = createPaseo({
-    refresh() {
-      if (interceptPrefVerify) {
-        interceptPrefVerify = false;
-        prefVerifyStarted.resolve();
-        return prefVerify.promise;
+    async refresh() {
+      if (pauseRecovery) {
+        pauseRecovery = false;
+        recoveryStarted.resolve();
+        return recovery.promise;
       }
-      return Promise.resolve(agentSnapshot(agentId));
+      return agentSnapshot(agentId, { status: "running" });
     },
-    refetch: async () => ({
-      entries: replyTurn("t1", ["Private"], { messageId: "msg-stale-denial" }),
-    }),
+    refetch: async () => ({ entries: [] }),
   });
 
   const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
   t.after(unsub);
-  await setImmediate();
-  assert.deepEqual(events.at(-1).items, ["Private"]);
+  assertSanitized(events.at(-1));
 
-  interceptPrefVerify = true;
+  // With no attachment or cached items, the settings broadcast needs no access check.
+  pauseRecovery = true;
   harness.setPreferences({ genUiAutoYield: false });
-  await prefVerifyStarted.promise;
+  await recoveryStarted.promise;
+
+  await harness.open(agentId);
+  await setImmediate();
+  assert.equal(events.at(-1).attached, true);
+
+  recovery.resolve(null);
+  await setImmediate();
+  assert.equal(events.at(-1).attached, true);
 
   harness.setPreferences({ showStatusDot: false });
   await setImmediate();
   assert.equal(events.at(-1).showStatusDot, false);
-
-  prefVerify.resolve(null);
-  await setImmediate();
-
-  harness.setPreferences({ showStatusDot: true });
-  await setImmediate();
-  assert.equal(events.at(-1).showStatusDot, true);
   assert.equal(events.at(-1).attached, true);
 });
 
@@ -1469,7 +1507,7 @@ test("transient verification error during turn.before still clears prior-turn su
 
   failTransient = true;
   await harness.beginTurn(agentId);
-  assert.deepEqual(events.at(-1).items, []);
+  assertSanitized(events.at(-1));
 
   failTransient = false;
   turnEntries = [
@@ -1517,7 +1555,7 @@ test("agent.open.before injects instruction for interactive capable sessions and
     await harness.open("agent-already-injected", { appendSystemPrompt: [`${PROMPT_TAG}\nexisting`] }),
     undefined,
   );
-  assert.equal(await harness.open("agent-non-interactive", { purpose: "subagent" }), undefined);
+  assert.equal(await harness.open("agent-non-interactive", { purpose: "history" }), undefined);
   assert.equal(
     await harness.open("agent-no-cap", { capabilities: { appendSystemPrompt: false } }),
     undefined,
@@ -1592,25 +1630,26 @@ test("yields suggestions on interactive ui fence or render_ui genui-block, keeps
   assert.deepEqual(events.at(-1).items, []);
 
   // 3. Interactive card emitted via render_ui plugin timeline entry -> yield suggestions.
-  entries = [
-    ...entries,
-    { turnId: "t3", seqEnd: 5, item: { type: "user_message", text: "Draft plan" } },
-    {
-      turnId: "t3",
-      seqEnd: 6,
-      item: {
-        type: "plugin",
-        pluginId: GENUI_PLUGIN_ID,
-        kind: GENUI_BLOCK_KIND,
-        data: { language: "ui", code: 'Card("Plan", [Plan([{title: "Step 1"}])])' },
-      },
+  const user = { turnId: "t3", seqEnd: 5, item: { type: "user_message", text: "Draft plan" } };
+  const assistant = {
+    turnId: "t3",
+    seqEnd: 7,
+    item: { type: "assistant_message", text: "Ready.\n\n```next-replies\nAlso hidden\n```" },
+  };
+  entries = [user, assistant];
+  await harness.completeTurn(agentId, "t3", paseo);
+  assert.deepEqual(events.at(-1).items, ["Also hidden"]);
+  const plan = {
+    turnId: "t3",
+    seqEnd: 6,
+    item: {
+      type: "plugin",
+      pluginId: GENUI_PLUGIN_ID,
+      kind: GENUI_BLOCK_KIND,
+      data: { language: "ui", code: 'Card("Plan", [Plan([{title: "Step 1"}])])' },
     },
-    {
-      turnId: "t3",
-      seqEnd: 7,
-      item: { type: "assistant_message", text: "Ready.\n\n```next-replies\nAlso hidden\n```" },
-    },
-  ];
+  };
+  entries = [user, plan, assistant];
   await harness.completeTurn(agentId, "t3", paseo);
   assert.deepEqual(events.at(-1).items, []);
 });
@@ -1641,7 +1680,7 @@ test("preserves previous turn suggestions across [genui] autoRepair unless repai
           "Here is the status.",
           "",
           "```ui",
-          'Card("Broken", [Metric("A")])',
+          'Card("Broken", [Form(',
           "```",
           "",
           "```next-replies",
@@ -1716,7 +1755,11 @@ test("preserves previous turn suggestions across [genui] autoRepair unless repai
   );
   t.after(unsub3);
   await setImmediate();
+  assert.equal(events3.at(-1).attached, true);
   assert.deepEqual(events3.at(-1).items, []);
+  harness.setPreferences({ genUiAutoYield: false });
+  await setImmediate();
+  assert.deepEqual(events3.at(-1).items, ["Option A"]);
 });
 
 test("falls back to GenUI FollowUps from ui fences or render_ui blocks when next-replies is absent", async (t) => {
@@ -1864,54 +1907,57 @@ test("recovers attached state from earlier next-replies in timeline tail after p
   assert.deepEqual(unattachedEvents.at(-1).items, []);
 });
 
-test("walks older timeline page to recover attached state across long tool-call turns", async (t) => {
-  const harness = createHarness(t);
-  const agentId = "agent-long-tool-chain";
-  const calls = [];
+for (const boundaryPage of ["tail", "before"]) {
+  test(`recovers attachment from an older page with the current user message in ${boundaryPage}`, async (t) => {
+    const harness = createHarness(t);
+    const agentId = "agent-long-tool-chain";
+    const calls = [];
+    const history = [
+      ...replyTurn("t1", ["Ship fix"], { seqStart: 9 }),
+      { turnId: "t2", seqEnd: 11, item: { type: "user_message", text: "Continue" } },
+      { turnId: "t2", seqEnd: 12, item: { type: "tool_call", name: "run_command" } },
+      { turnId: "t2", seqEnd: 13, item: { type: "assistant_message", text: "Done." } },
+    ];
+    const split = boundaryPage === "tail" ? 2 : 3;
+    const startCursor = history[split].seqEnd;
+    const paseo = createPaseo({
+      refresh: async () => agentSnapshot(agentId),
+      async refetch({ direction, cursor }) {
+        calls.push([direction, cursor]);
+        if (direction === "tail") {
+          return { entries: history.slice(split), hasOlder: true, startCursor };
+        }
+        return { entries: history.slice(0, split), hasOlder: false };
+      },
+    });
 
-  const paseo = createPaseo({
-    refresh: async () => agentSnapshot(agentId),
-    refetch: async (opts) => {
-      calls.push(opts);
-      if (opts.direction === "tail") {
-        return {
-          entries: [
-            { turnId: "t2", seqEnd: 40, item: { type: "tool_call", name: "run_command" } },
-            { turnId: "t2", seqEnd: 41, item: { type: "assistant_message", text: "Done." } },
-          ],
-          hasOlder: true,
-          startCursor: 11,
-        };
-      }
-      return {
-        entries: replyTurn("t1", ["Ship fix"], { user: "Check", seqStart: 9, prefix: "Checked." }),
-        hasOlder: false,
-        startCursor: null,
-      };
-    },
+    const events = [];
+    const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
+    t.after(unsub);
+    await setImmediate();
+
+    assert.deepEqual(calls, [["tail", undefined], ["before", startCursor]]);
+    assert.equal(events.at(-1).attached, true);
+    assert.ok(events.every((ev) => ev.items.length === 0 && ev.turnKey === ""));
   });
-
-  const events = [];
-  const unsub = await harness.watch({ agentId }, { paseo, push: (ev) => events.push(ev) });
-  t.after(unsub);
-  await setImmediate();
-
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].direction, "tail");
-  assert.equal(calls[1].direction, "before");
-  assert.equal(calls[1].cursor, 11);
-  assert.equal(events.at(-1).attached, true);
-  assert.deepEqual(events.at(-1).items, []);
-});
+}
 
 test("long turns walk older pages for earlier GenUI Form and keep suggestions past budget unless lookback fails", async (t) => {
   await t.test("yields when an interactive GenUI Form appears several pages before the final reply", async (st) => {
     const harness = createHarness(st);
     const agentId = "agent-paged-form";
-    const fetchDirs = [];
+    const requests = [];
 
     // Explicitly control page boundaries so multi-page walk does not depend on page-size constants.
     const pagesByCursor = new Map([
+      [
+        3,
+        {
+          entries: [{ turnId: "t-long", seqEnd: 15, item: { type: "tool_call", name: "read_file" } }],
+          hasOlder: true,
+          startCursor: 2,
+        },
+      ],
       [
         2,
         {
@@ -1945,7 +1991,7 @@ test("long turns walk older pages for earlier GenUI Form and keep suggestions pa
     const paseo = createPaseo({
       refresh: async () => agentSnapshot(agentId),
       refetch: async (query) => {
-        fetchDirs.push(query.direction);
+        requests.push([query.direction, query.cursor]);
         if (query.direction === "tail") {
           return {
             entries: [
@@ -1961,7 +2007,7 @@ test("long turns walk older pages for earlier GenUI Form and keep suggestions pa
               },
             ],
             hasOlder: true,
-            startCursor: 2,
+            startCursor: 3,
           };
         }
         return pagesByCursor.get(query.cursor) ?? { entries: [], hasOlder: false, startCursor: null };
@@ -1973,17 +2019,17 @@ test("long turns walk older pages for earlier GenUI Form and keep suggestions pa
     st.after(unsub);
     await setImmediate();
 
-    assert.equal(fetchDirs[0], "tail");
-    assert.ok(fetchDirs.filter((d) => d === "before").length >= 2);
+    assert.deepEqual(requests, [["tail", undefined], ["before", 3], ["before", 2], ["before", 1]]);
     assert.deepEqual(events.at(-1).items, []);
     assert.equal(events.at(-1).attached, true);
   });
 
-  // Tail with a display-only card + next-replies, preceded by unbounded tool calls (no user_message).
-  const makeUnboundedToolPaseo = ({ failBefore = false, stallCursor = false } = {}) => {
+  // A finite history also lets the test finish if the lookback guard regresses.
+  const historyPages = 998;
+  const makeLongTurnPaseo = (agentId, { failBefore = false, stallCursor = false }) => {
     let beforeCalls = 0;
     const paseo = createPaseo({
-      refresh: async () => agentSnapshot("agent-unbounded"),
+      refresh: async () => agentSnapshot(agentId),
       refetch: async (query) => {
         if (query.direction === "tail") {
           return {
@@ -2000,7 +2046,7 @@ test("long turns walk older pages for earlier GenUI Form and keep suggestions pa
               },
             ],
             hasOlder: true,
-            startCursor: 998,
+            startCursor: historyPages,
           };
         }
         beforeCalls += 1;
@@ -2008,7 +2054,7 @@ test("long turns walk older pages for earlier GenUI Form and keep suggestions pa
         const nextCursor = stallCursor ? query.cursor : query.cursor - 1;
         return {
           entries: [{ turnId: "t-huge", seqEnd: query.cursor, item: { type: "tool_call", name: "step" } }],
-          hasOlder: true,
+          hasOlder: beforeCalls < historyPages,
           startCursor: nextCursor,
         };
       },
@@ -2023,19 +2069,18 @@ test("long turns walk older pages for earlier GenUI Form and keep suggestions pa
     await t.test(`keeps display-only turn suggestions on ${label}`, async (st) => {
       const harness = createHarness(st);
       const events = [];
-      const { paseo, getBeforeCalls } = makeUnboundedToolPaseo(opts);
+      const agentId = `agent-long-${label}`;
+      const { paseo, getBeforeCalls } = makeLongTurnPaseo(agentId, opts);
       const unsub = await harness.watch(
-        { agentId: `agent-long-${label}` },
+        { agentId },
         { paseo, push: (ev) => events.push(ev) },
       );
       st.after(unsub);
       await setImmediate();
 
-      if (opts.stallCursor) {
-        assert.equal(getBeforeCalls(), 1);
-      } else {
-        assert.ok(getBeforeCalls() > 1);
-      }
+      const calls = getBeforeCalls();
+      if (opts.stallCursor) assert.equal(calls, 1);
+      else assert.ok(calls > 1 && calls < historyPages);
       assert.deepEqual(events.at(-1).items, ["Keep long-turn reply"]);
       assert.equal(events.at(-1).attached, true);
     });
@@ -2044,19 +2089,22 @@ test("long turns walk older pages for earlier GenUI Form and keep suggestions pa
   await t.test("yields conservatively on older-page error unless genUiAutoYield is off", async (st) => {
     const harness = createHarness(st);
     const events = [];
-    const { paseo } = makeUnboundedToolPaseo({ failBefore: true });
+    const agentId = "agent-long-older-error";
+    const { paseo, getBeforeCalls } = makeLongTurnPaseo(agentId, { failBefore: true });
     const unsub = await harness.watch(
-      { agentId: "agent-long-older-error" },
+      { agentId },
       { paseo, push: (ev) => events.push(ev) },
     );
     st.after(unsub);
     await setImmediate();
 
+    assert.equal(getBeforeCalls(), 1);
     assert.deepEqual(events.at(-1).items, []);
     assert.equal(events.at(-1).attached, true);
 
     harness.setPreferences({ genUiAutoYield: false });
     await setImmediate();
+    assert.equal(getBeforeCalls(), 2);
     assert.deepEqual(events.at(-1).items, ["Keep long-turn reply"]);
   });
 });
@@ -2429,86 +2477,50 @@ test("first watch interleaving with GenUI preference change still recovers sugge
 });
 
 test("preference refresh falls back to remaining subscriber when first subscriber fails", async (t) => {
-  await t.test("disconnects with null access snapshot", async (st) => {
-    const harness = createHarness(st);
-    const agentId = "agent-fallback-null";
-    const eventsB = [];
-    const checkStarted = Promise.withResolvers();
-    const checkResult = Promise.withResolvers();
-    let blockA = false;
-
-    const entries = replyTurn("t1", ["Recovered B"], { messageId: "msg-fb-null" });
-    const paseoA = createPaseo({
-      refresh() {
-        if (blockA) {
-          blockA = false;
+  for (const status of [null, "running", "idle"]) {
+    await t.test(`disconnects during access verification returning ${status}`, async (st) => {
+      const harness = createHarness(st, { initialEnabled: false });
+      const agentId = `agent-fallback-${status}`;
+      const eventsB = [];
+      const checkStarted = Promise.withResolvers();
+      const checkResult = Promise.withResolvers();
+      let blockA = false;
+      let readsA = 0;
+      const paseoA = createPaseo({
+        async refresh() {
+          if (!blockA) return agentSnapshot(agentId);
           checkStarted.resolve();
           return checkResult.promise;
-        }
-        return Promise.resolve(agentSnapshot(agentId));
-      },
-      refetch: async () => ({ entries }),
+        },
+        async refetch() {
+          readsA++;
+          return { entries: replyTurn("t1", ["Disconnected A"]) };
+        },
+      });
+      const paseoB = createPaseo({
+        refresh: async () => agentSnapshot(agentId),
+        refetch: async () => ({ entries: replyTurn("t1", ["Recovered B"]) }),
+      });
+
+      const unsubA = await harness.watch({ agentId }, { paseo: paseoA, push() {} });
+      const unsubB = await harness.watch({ agentId }, { paseo: paseoB, push: (ev) => eventsB.push(ev) });
+      st.after(unsubB);
+      assert.equal(eventsB.at(-1).enabled, false);
+
+      // Enabling an unattached session starts recovery without a competing access check.
+      blockA = true;
+      harness.setPreferences({ enabled: true });
+      await checkStarted.promise;
+      assert.equal(eventsB.at(-1).enabled, true);
+      assert.deepEqual(eventsB.at(-1).items, []);
+
+      unsubA();
+      checkResult.resolve(status === null ? null : agentSnapshot(agentId, { status }));
+      await setImmediate();
+      assert.equal(readsA, 0);
+      assert.deepEqual(eventsB.at(-1).items, ["Recovered B"]);
     });
-    const paseoB = createPaseo({
-      refresh: async () => agentSnapshot(agentId),
-      refetch: async () => ({ entries }),
-    });
-
-    const unsubA = await harness.watch({ agentId }, { paseo: paseoA, push() {} });
-    await setImmediate();
-    const unsubB = await harness.watch({ agentId }, { paseo: paseoB, push: (ev) => eventsB.push(ev) });
-    st.after(unsubB);
-    assert.deepEqual(eventsB.at(-1).items, ["Recovered B"]);
-
-    blockA = true;
-    harness.setPreferences({ genUiAutoYield: false });
-    await checkStarted.promise;
-
-    unsubA();
-    checkResult.resolve(null);
-    await setImmediate();
-    assert.deepEqual(eventsB.at(-1).items, ["Recovered B"]);
-  });
-
-  await t.test("disconnects returning stale running status", async (st) => {
-    const harness = createHarness(st);
-    const agentId = "agent-fallback-running";
-    const eventsB = [];
-    const checkStarted = Promise.withResolvers();
-    const checkResult = Promise.withResolvers();
-    let blockA = false;
-
-    const entries = replyTurn("t1", ["Recovered B"], { messageId: "msg-fb-run" });
-    const paseoA = createPaseo({
-      refresh() {
-        if (blockA) {
-          blockA = false;
-          checkStarted.resolve();
-          return checkResult.promise;
-        }
-        return Promise.resolve(agentSnapshot(agentId, { status: "running" }));
-      },
-      refetch: async () => ({ entries }),
-    });
-    const paseoB = createPaseo({
-      refresh: async () => agentSnapshot(agentId),
-      refetch: async () => ({ entries }),
-    });
-
-    const unsubA = await harness.watch({ agentId }, { paseo: paseoA, push() {} });
-    const unsubB = await harness.watch({ agentId }, { paseo: paseoB, push: (ev) => eventsB.push(ev) });
-    st.after(unsubB);
-    await setImmediate();
-
-    blockA = true;
-    harness.setPreferences({ genUiAutoYield: false });
-    await checkStarted.promise;
-
-    unsubA();
-    checkResult.resolve(agentSnapshot(agentId, { status: "running" }));
-    await setImmediate();
-    assert.deepEqual(eventsB.at(-1).items, ["Recovered B"]);
-  });
+  }
 
   await t.test("disconnects with error mid-tail timeline fetch", async (st) => {
     const harness = createHarness(st);
@@ -2518,7 +2530,7 @@ test("preference refresh falls back to remaining subscriber when first subscribe
     const fetchResult = Promise.withResolvers();
     let blockFetchA = false;
 
-    const entries = replyTurn("t1", ["Recovered B"], { messageId: "msg-fb-tail" });
+    const entries = replyTurn("t1", ["Cached A"]);
     const paseoA = createPaseo({
       refresh: async () => agentSnapshot(agentId),
       refetch() {
@@ -2532,14 +2544,14 @@ test("preference refresh falls back to remaining subscriber when first subscribe
     });
     const paseoB = createPaseo({
       refresh: async () => agentSnapshot(agentId),
-      refetch: async () => ({ entries }),
+      refetch: async () => ({ entries: replyTurn("t1", ["Recovered B"]) }),
     });
 
     const unsubA = await harness.watch({ agentId }, { paseo: paseoA, push() {} });
     await setImmediate();
     const unsubB = await harness.watch({ agentId }, { paseo: paseoB, push: (ev) => eventsB.push(ev) });
     st.after(unsubB);
-    assert.deepEqual(eventsB.at(-1).items, ["Recovered B"]);
+    assert.deepEqual(eventsB.at(-1).items, ["Cached A"]);
 
     blockFetchA = true;
     harness.setPreferences({ genUiAutoYield: false });
@@ -2558,7 +2570,7 @@ test("preference refresh falls back to remaining subscriber when first subscribe
     const beforeStarted = Promise.withResolvers();
     const beforeResult = Promise.withResolvers();
     let failBeforeA = false;
-    let bTimelineCalls = 0;
+    const bTimelineCalls = [];
 
     const tailEntries = [
       { turnId: "t-long", seqEnd: 39, item: { type: "tool_call", name: "read_file" } },
@@ -2593,7 +2605,7 @@ test("preference refresh falls back to remaining subscriber when first subscribe
     const paseoB = createPaseo({
       refresh: async () => agentSnapshot(agentId),
       refetch: async (query) => {
-        bTimelineCalls += 1;
+        bTimelineCalls.push(query.direction);
         return query.direction === "tail"
           ? { entries: tailEntries, hasOlder: true, startCursor: 10 }
           : { entries: olderEntries, hasOlder: false, startCursor: 9 };
@@ -2615,7 +2627,7 @@ test("preference refresh falls back to remaining subscriber when first subscribe
     beforeResult.resolve({ error: "disconnected" });
     await setImmediate();
 
-    assert.ok(bTimelineCalls >= 2, `Expected subscriber B to run tail+before lookback, got ${bTimelineCalls}`);
+    assert.deepEqual(bTimelineCalls, ["tail", "before"]);
     assert.deepEqual(eventsB.at(-1).items, ["Long turn ok"]);
   });
 });
