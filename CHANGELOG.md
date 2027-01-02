@@ -2,6 +2,21 @@
 
 All notable changes to `paseo-quick-reply` are documented in this file.
 
+## [0.2.5] - 2027-01-02
+
+### Changed
+- **Display name & copy update**: renamed user-facing plugin titles and descriptions to **Suggested Replies** / **回复建议** across `paseo-plugin.json`, `index.client.tsx`, `README.md`, `OVERVIEW.md`, and `OVERVIEW.zh-CN.md`, while keeping plugin ID `quick-reply` and npm package name `paseo-quick-reply` unchanged for in-place upgrades.
+- **Repository metadata**: updated GitHub repository URLs and install links in `package.json` and `README.md` to `schwarzgelben/paseo-suggested-replies`.
+- **Codebase & documentation cleanup**: extracted `shared/fences.ts` to unify CommonMark and GenUI fence scanning, streamlined server/client/shared state handling and test fixtures (88 passing tests), and rewrote `README.md`, `OVERVIEW.md`, and `OVERVIEW.zh-CN.md` against the current source code.
+
+### Fixed
+- Released `Tab` back to default navigation once a lone suggestion is already selected, and tightened idle-close history recovery, dismissal persistence, and turn-boundary pagination handling.
+
+### 中文摘要
+- 展示名与文案更新：将界面标题与描述统一更新为「Suggested Replies / 回复建议」（保留插件 ID `quick-reply` 与 npm 包名 `paseo-quick-reply`，老用户可平滑升级），并按源码核对重构 `README.md`、`OVERVIEW.md` 与 `OVERVIEW.zh-CN.md`。
+- 仓库地址同步：将 `package.json` 与 `README.md` 中的 GitHub 仓库链接更新为 `schwarzgelben/paseo-suggested-replies`。
+- 代码精简与边界修复：新增 `shared/fences.ts` 统一围栏扫描，精简服务端、客户端、共享逻辑与测试夹具（88 项测试通过），并修复仅 1 条建议填入后 `Tab` 释放、空闲回收历史恢复与分页边界处理。
+
 ## [0.2.4] - 2027-01-02
 
 ### Fixed

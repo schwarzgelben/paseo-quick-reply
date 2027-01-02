@@ -1,8 +1,8 @@
 # Suggested Replies for Paseo
 
 [![npm version](https://img.shields.io/npm/v/paseo-quick-reply)](https://www.npmjs.com/package/paseo-quick-reply)
-[![GitHub Release](https://img.shields.io/github/v/release/schwarzgelben/paseo-quick-reply)](https://github.com/schwarzgelben/paseo-quick-reply/releases)
-[![CI](https://github.com/schwarzgelben/paseo-quick-reply/actions/workflows/ci.yml/badge.svg)](https://github.com/schwarzgelben/paseo-quick-reply/actions/workflows/ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/schwarzgelben/paseo-suggested-replies)](https://github.com/schwarzgelben/paseo-suggested-replies/releases)
+[![CI](https://github.com/schwarzgelben/paseo-suggested-replies/actions/workflows/ci.yml/badge.svg)](https://github.com/schwarzgelben/paseo-suggested-replies/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 English | [简体中文](#中文说明)
@@ -36,13 +36,13 @@ Install from npm:
 ```sh
 paseo plugin install npm:paseo-quick-reply
 # Or pin a specific version
-paseo plugin install npm:paseo-quick-reply@0.2.4
+paseo plugin install npm:paseo-quick-reply@0.2.5
 ```
 
 Or install from GitHub or a local checkout:
 
 ```sh
-paseo plugin install git:schwarzgelben/paseo-quick-reply
+paseo plugin install git:schwarzgelben/paseo-suggested-replies
 paseo plugin install .
 ```
 
@@ -163,13 +163,13 @@ Release history: [CHANGELOG.md](CHANGELOG.md).
 ```sh
 paseo plugin install npm:paseo-quick-reply
 # 或指定版本
-paseo plugin install npm:paseo-quick-reply@0.2.4
+paseo plugin install npm:paseo-quick-reply@0.2.5
 ```
 
 也可以从 GitHub 或当前本地克隆目录安装：
 
 ```sh
-paseo plugin install git:schwarzgelben/paseo-quick-reply
+paseo plugin install git:schwarzgelben/paseo-suggested-replies
 paseo plugin install .
 ```
 

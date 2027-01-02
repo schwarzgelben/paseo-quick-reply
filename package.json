@@ -1,6 +1,6 @@
 {
   "name": "paseo-quick-reply",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Get up to three suggested replies based on your conversation. Add one to your draft or combine several, then edit before sending.",
   "keywords": [
     "paseo",
@@ -10,13 +10,13 @@
   ],
   "author": "schwarzgelben",
   "license": "MIT",
-  "homepage": "https://github.com/schwarzgelben/paseo-quick-reply#readme",
+  "homepage": "https://github.com/schwarzgelben/paseo-suggested-replies#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/schwarzgelben/paseo-quick-reply.git"
+    "url": "git+https://github.com/schwarzgelben/paseo-suggested-replies.git"
   },
   "bugs": {
-    "url": "https://github.com/schwarzgelben/paseo-quick-reply/issues"
+    "url": "https://github.com/schwarzgelben/paseo-suggested-replies/issues"
   },
   "type": "module",
   "publishConfig": {
